@@ -2,21 +2,36 @@ name: uvprobe
 
 on:
   workflow_dispatch:
+    inputs:
+      runs-on:
+        description: runner image
+        required: true
+        default: ubuntu-26.04
+        type: choice
+        options:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
 
 jobs:
   probe:
-    runs-on: ubuntu-26.04
+    runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 10
     steps:
       - name: probe uvx and the gh MCP server
         run: |
           set -x
+          uname -m
           echo "PATH=$PATH"
-          curl -fsSL --max-time 120 -o /tmp/uv.tgz https://github.com/astral-sh/uv/releases/download/0.13.12/uv-x86_64-unknown-linux-gnu.tar.gz
+          case "$(uname -m)" in
+            x86_64) triple=x86_64-unknown-linux-gnu ;;
+            aarch64|arm64) triple=aarch64-unknown-linux-gnu ;;
+          esac
+          curl -fsSL --max-time 120 -o /tmp/uv.tgz "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-${triple}.tar.gz"
           sudo mkdir -p /usr/local/bin
           sudo tar xzf /tmp/uv.tgz -C /usr/local/bin --strip-components=1
+          file /usr/local/bin/uvx /usr/local/bin/uv || true
           command -v uvx
-          ls -l /usr/local/bin/uvx /usr/local/bin/uv
           uvx --version
           export UV_TOOL_DIR=/tmp/uvtools UV_PYTHON_INSTALL_DIR=/tmp/uvpython
           timeout 90 uvx gh-mcp --help >/dev/null 2>&1 && echo "gh-mcp ok" || echo "gh-mcp failed: $?"
+          command -v gh; gh --version | head -1
