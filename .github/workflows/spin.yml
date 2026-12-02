@@ -1,0 +1,48 @@
+name: spin
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: number of ephemeral promplate runners to start (1-20)
+        required: true
+        default: "2"
+        type: string
+
+jobs:
+  spin:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - name: start ephemeral promplate runners
+        env:
+          ADMIN_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
+          COUNT: ${{ inputs.count }}
+        run: |
+          set -euo pipefail
+          case "$COUNT" in ''|*[!0-9]*) echo "count must be an integer 1-20" >&2; exit 1;; esac
+          if [ "$COUNT" -lt 1 ] || [ "$COUNT" -gt 20 ]; then echo "count must be an integer 1-20" >&2; exit 1; fi
+          ver=2.338.2
+          curl -fsSL -o /tmp/runner.tar.gz "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-linux-x64-${ver}.tar.gz"
+          for i in $(seq 1 "$COUNT"); do
+            dir="/tmp/r${i}"
+            mkdir -p "$dir"
+            tar xzf /tmp/runner.tar.gz -C "$dir"
+            tok=$(curl -fsS -X POST \
+              -H "authorization: Bearer ${ADMIN_TOKEN}" \
+              -H "accept: application/vnd.github+json" \
+              "https://api.github.com/orgs/promplate/actions/runners/registration-token" | jq -r .token)
+            (
+              cd "$dir"
+              ./bin/installdependencies.sh >/dev/null 2>&1 || true
+              ./config.sh --url https://github.com/promplate --token "$tok" \
+                --ephemeral --unattended --replace \
+                --name "ephemeral-${GITHUB_RUN_ID}-${i}" \
+                --labels ephemeral,ubuntu-26.04
+              exec ./run.sh
+            ) &
+            echo "runner $i registered as ephemeral-${GITHUB_RUN_ID}-${i}"
+          done
+          echo "waiting for ${COUNT} runners to take one job each"
+          wait
+          echo "all ${COUNT} runners finished their single job"
