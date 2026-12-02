@@ -54,6 +54,11 @@ jobs:
             '
           }
           tag() { awk -v tag="[r$1] " '{ print tag $0; fflush() }'; }
+          # gh-mcp is spawned through uvx; the review action installs uv under RUNNER_TEMP, which Codex
+          # sometimes fails to resolve, so put a system-wide uv/uvx on PATH before any job starts.
+          if ! command -v uvx >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh >/dev/null
+          fi
           ver=2.338.2
           curl -fsSL -o /tmp/runner.tar.gz "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
           i=1
