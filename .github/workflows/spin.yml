@@ -8,10 +8,20 @@ on:
         required: true
         default: "2"
         type: string
+      runs-on:
+        description: runner image
+        required: true
+        default: ubuntu-26.04
+        type: choice
+        options:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+          - macos-26-intel
+          - xcode-27
 
 jobs:
   spin:
-    runs-on: ubuntu-26.04
+    runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 60
     steps:
       - name: start ephemeral promplate runners
@@ -22,6 +32,13 @@ jobs:
           set -euo pipefail
           case "$COUNT" in ''|*[!0-9]*) echo "count must be an integer 1-20" >&2; exit 1;; esac
           if [ "$COUNT" -lt 1 ] || [ "$COUNT" -gt 20 ]; then echo "count must be an integer 1-20" >&2; exit 1; fi
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64) pkg=linux-x64 ;;
+            Linux/aarch64|Linux/arm64) pkg=linux-arm64 ;;
+            Darwin/x86_64) pkg=osx-x64 ;;
+            Darwin/arm64) pkg=osx-arm64 ;;
+            *) echo "unsupported platform $(uname -s)/$(uname -m)" >&2; exit 1 ;;
+          esac
           # Best-effort redaction: this log is public, so scrub common secret shapes before forwarding.
           redact() {
             perl -pe 'BEGIN{$|=1}
@@ -36,10 +53,12 @@ jobs:
               s/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/[REDACTED-EMAIL]/g;
             '
           }
+          tag() { awk -v tag="[r$1] " '{ print tag $0; fflush() }'; }
           ver=2.338.2
-          curl -fsSL -o /tmp/runner.tar.gz "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-linux-x64-${ver}.tar.gz"
-          for i in $(seq 1 "$COUNT"); do
-            dir="/tmp/r${i}"
+          curl -fsSL -o /tmp/runner.tar.gz "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
+          i=1
+          while [ "$i" -le "$COUNT" ]; do
+            dir="$HOME/eph-r${i}"
             mkdir -p "$dir"
             tar xzf /tmp/runner.tar.gz -C "$dir"
             tok=$(curl -fsS -X POST \
@@ -48,11 +67,11 @@ jobs:
               "https://api.github.com/orgs/promplate/actions/runners/registration-token" | jq -r .token)
             (
               cd "$dir"
-              ./bin/installdependencies.sh >/dev/null 2>&1 || true
+              [ -f ./bin/installdependencies.sh ] && ./bin/installdependencies.sh >/dev/null 2>&1 || true
               ./config.sh --url https://github.com/promplate --token "$tok" \
                 --ephemeral --unattended --replace \
                 --name "ephemeral-${GITHUB_RUN_ID}-${i}" \
-                --labels ephemeral,ubuntu-26.04
+                --labels ephemeral
               # PagingLogger spools the real step transcript to _diag/pages/<timeline>_<record>_<page>.log,
               # flushing as its buffers fill, so tailing those pages reproduces the official job log.
               touch "$dir/.forward"
@@ -66,14 +85,15 @@ jobs:
                   done
                   sleep 0.5
                 done
-              ) | redact | sed -u "s/^/[r${i}] /" &
+              ) | redact | tag "$i" &
               fwd=$!
-              ./run.sh 2>&1 | redact | sed -u "s/^/[r${i}] /"
+              ./run.sh 2>&1 | redact | tag "$i"
               rm -f "$dir/.forward"
               sleep 2
               kill "$fwd" 2>/dev/null || true
             ) &
             echo "[r${i}] registered as ephemeral-${GITHUB_RUN_ID}-${i}"
+            i=$((i + 1))
           done
           echo "waiting for ${COUNT} runners to take one job each"
           wait
