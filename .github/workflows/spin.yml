@@ -113,8 +113,15 @@ jobs:
           ver=2.338.2
           echo "downloading actions runner ${pkg}"
           curl -fsSL --connect-timeout 10 --max-time 180 -o "$SPIN_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
+          # System packages install once; racing a copy per runner only fights over the dpkg lock.
+          mkdir -p "$SPIN_ROOT/base"
+          tar xzf "$SPIN_ROOT/runner.tar.gz" -C "$SPIN_ROOT/base"
+          (cd "$SPIN_ROOT/base" && { [ ! -f ./bin/installdependencies.sh ] || ./bin/installdependencies.sh >/dev/null 2>&1; }) || true
+          rm -rf "$SPIN_ROOT/base"
+          pids=""
           i=1
           while [ "$i" -le "$COUNT" ]; do
+            (
             dir="$HOME/eph-r${i}"
             rm -rf "$dir"
             mkdir -p "$dir/_log"
@@ -124,14 +131,10 @@ jobs:
               -H "authorization: Bearer ${admin}" \
               -H "accept: application/vnd.github+json" \
               "https://api.github.com/orgs/promplate/actions/runners/registration-token" | jq -r .token)
-            (
-              cd "$dir"
-              [ -f ./bin/installdependencies.sh ] && ./bin/installdependencies.sh >/dev/null 2>&1 || true
-              ./config.sh --url https://github.com/promplate --token "$tok" \
+            ( cd "$dir" && ./config.sh --url https://github.com/promplate --token "$tok" \
                 --ephemeral --unattended --replace \
                 --name "ephemeral-${GITHUB_RUN_ID}-${i}" \
-                --labels ephemeral >/dev/null
-            )
+                --labels ephemeral >/dev/null )
             echo "[r${i}] registered as ephemeral-${GITHUB_RUN_ID}-${i}"
             cat > "$dir/worker.sh" <<'WORKER'
           #!/bin/bash
@@ -170,8 +173,11 @@ jobs:
             echo "[r${i}] configured"
             nohup env PATH="$SPIN_ROOT/bin:$PATH" bash "$dir/worker.sh" "$dir" "$i" >/dev/null 2>&1 &
             echo $! > "$SPIN_ROOT/worker-$i.pid"
+            ) &
+            pids="$pids $!"
             i=$((i + 1))
           done
+          for p in $pids; do wait "$p" || exit 1; done
 
       - name: print the job links each runner took
         run: |
