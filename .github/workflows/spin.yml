@@ -39,6 +39,10 @@ jobs:
           set -euo pipefail
           case "$COUNT" in ''|*[!0-9]*) echo "count must be an integer 1-20" >&2; exit 1;; esac
           if [ "$COUNT" -lt 1 ] || [ "$COUNT" -gt 20 ]; then echo "count must be an integer 1-20" >&2; exit 1; fi
+          # Jobs must not inherit these: GH_TOKEN in the environment overrides the App token the review
+          # action writes into GH_CONFIG_DIR, and the runners' jobs would then fail with HTTP 403.
+          admin="$ADMIN_TOKEN"
+          unset ADMIN_TOKEN GH_TOKEN
           case "$(uname -s)/$(uname -m)" in
             Linux/x86_64) pkg=linux-x64 ;;
             Linux/aarch64|Linux/arm64) pkg=linux-arm64 ;;
@@ -132,7 +136,7 @@ jobs:
             mkdir -p "$dir/_log"
             tar xzf "$SPIN_ROOT/runner.tar.gz" -C "$dir"
             tok=$(curl -fsS -X POST \
-              -H "authorization: Bearer ${ADMIN_TOKEN}" \
+              -H "authorization: Bearer ${admin}" \
               -H "accept: application/vnd.github+json" \
               "https://api.github.com/orgs/promplate/actions/runners/registration-token" | jq -r .token)
             (
