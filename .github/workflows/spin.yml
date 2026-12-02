@@ -124,17 +124,34 @@ jobs:
           LIB
           # gh-mcp is spawned through uvx; the review action installs uv under RUNNER_TEMP, which Codex
           # sometimes fails to resolve, so put a system-wide uv/uvx on PATH before any job starts.
+          # The official installer has no download timeout and has hung here, so fetch the pinned
+          # release tarball directly instead.
           if ! command -v uvx >/dev/null 2>&1; then
-            curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh >/dev/null
+            case "$pkg" in
+              linux-x64) uv_triple=x86_64-unknown-linux-gnu ;;
+              linux-arm64) uv_triple=aarch64-unknown-linux-gnu ;;
+              osx-x64) uv_triple=x86_64-apple-darwin ;;
+              osx-arm64) uv_triple=aarch64-apple-darwin ;;
+            esac
+            echo "installing uv ${uv_triple}"
+            if curl -fsSL --connect-timeout 10 --max-time 120 -o "$SPIN_ROOT/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-${uv_triple}.tar.gz"; then
+              sudo mkdir -p /usr/local/bin
+              sudo tar xzf "$SPIN_ROOT/uv.tar.gz" -C /usr/local/bin --strip-components=1
+              echo "uv installed"
+            else
+              echo "uv download failed; jobs that need uvx may fail"
+            fi
           fi
           ver=2.338.2
-          curl -fsSL -o "$SPIN_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
+          echo "downloading actions runner ${pkg}"
+          curl -fsSL --connect-timeout 10 --max-time 180 -o "$SPIN_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
           i=1
           while [ "$i" -le "$COUNT" ]; do
             dir="$HOME/eph-r${i}"
             rm -rf "$dir"
             mkdir -p "$dir/_log"
             tar xzf "$SPIN_ROOT/runner.tar.gz" -C "$dir"
+            echo "[r${i}] configuring"
             tok=$(curl -fsS -X POST \
               -H "authorization: Bearer ${admin}" \
               -H "accept: application/vnd.github+json" \
@@ -179,6 +196,7 @@ jobs:
           sleep 2
           touch .done
           WORKER
+            echo "[r${i}] configured"
             nohup bash "$dir/worker.sh" "$dir" "$i" >/dev/null 2>&1 &
             echo $! > "$SPIN_ROOT/worker-$i.pid"
             i=$((i + 1))
