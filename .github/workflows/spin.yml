@@ -73,7 +73,12 @@ jobs:
           # One flat stream: each line is tagged with its runner and printed as it came. GitHub's own
           # ::group:: markers are not re-emitted here, because several runners' markers would
           # interleave into invalid nesting; prefixed with the tag, they display as literal text.
-          mux_line() { printf '[r%s] %s\n' "$1" "$2"; }
+          # The tag itself is colored per runner so the browser log makes the source obvious.
+          mux_line() {
+            palette=(31 32 33 34 35 36 91 92 93 94 95 96)
+            c=${palette[$((($1 - 1) % 12))]}
+            printf '\033[%sm[r%s]\033[0m %s\n' "$c" "$1" "$2"
+          }
           LIB
           # gh-mcp is spawned through uvx; the review action installs uv under RUNNER_TEMP, which Codex
           # sometimes fails to resolve, so put a system-wide uv/uvx on PATH before any job starts.
@@ -262,7 +267,7 @@ jobs:
             i=$((i + 1))
           done
           touch "$SPIN_ROOT/shim.log"
-          tail -n +1 -F "$SPIN_ROOT/shim.log" 2>/dev/null | while IFS= read -r line; do echo "[shim] $line"; done &
+          tail -n +1 -F "$SPIN_ROOT/shim.log" 2>/dev/null | while IFS= read -r line; do printf '\033[90m[shim]\033[0m %s\n' "$line"; done &
           tpids="$tpids $!"
           deadline=$((SECONDS + 1500))
           wpids=""
