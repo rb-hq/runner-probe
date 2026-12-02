@@ -137,6 +137,9 @@ jobs:
             if curl -fsSL --connect-timeout 10 --max-time 120 -o "$SPIN_ROOT/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-${uv_triple}.tar.gz"; then
               sudo mkdir -p /usr/local/bin
               sudo tar xzf "$SPIN_ROOT/uv.tar.gz" -C /usr/local/bin --strip-components=1
+              # Codex may spawn MCP servers with a reduced PATH; /usr/bin is in every fallback.
+              sudo ln -sf /usr/local/bin/uv /usr/bin/uv
+              sudo ln -sf /usr/local/bin/uvx /usr/bin/uvx
               echo "uv installed"
             else
               echo "uv download failed; jobs that need uvx may fail"
@@ -182,6 +185,7 @@ jobs:
           dir="$1"; i="$2"
           source "$SPIN_ROOT/lib.sh"
           cd "$dir" || exit 1
+          echo "worker PATH=$PATH" >> "$dir/_log/transcript.log"
           rm -f .done
           touch .forward
           # PagingLogger spools the real step transcript to _diag/pages/<timeline>_<record>_<page>.log,
