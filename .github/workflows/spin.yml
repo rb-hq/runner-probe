@@ -196,6 +196,7 @@ jobs:
             while [ -e .forward ]; do
               if [ -z "$jobid" ]; then
                 jobid=$(grep -ho '"jobId": "[^"]*"' "$PWD"/_diag/Worker_*.log 2>/dev/null | head -1 | cut -d'"' -f4)
+                [ -z "$jobid" ] || echo "$jobid" > "$SPIN_ROOT/jobid-$i"
               fi
               for f in "$PWD"/_diag/pages/*.log; do
                 [ -e "$f" ] || continue
@@ -226,48 +227,48 @@ jobs:
           deadline=$((SECONDS + 1500))
           i=1
           while [ "$i" -le "$COUNT" ]; do
-            rm -f "$SPIN_ROOT/job-$i"
+            rm -f "$SPIN_ROOT/job-$i" "$SPIN_ROOT/jobid-$i"
             i=$((i + 1))
           done
-          rm -f "$SPIN_ROOT/matches.tmp"
-          run_ids() {
+          # The worker writes each runner's job id as soon as its diag log names it. Searching runs
+          # instead misses jobs whose run was created before this spin and stays open afterwards.
+          find_by_runner_name() {
             page=1
-            while [ "$page" -le "$2" ]; do
-              gh api "repos/${REPO}/actions/runs?per_page=100&$1&page=${page}" \
-                --jq '.workflow_runs[] | select(.updated_at >= "'"${started}"'") | .id' 2>/dev/null || true
+            while [ "$page" -le 5 ]; do
+              for rid in $(gh api "repos/${REPO}/actions/runs?per_page=100&status=completed&page=${page}" --jq '.workflow_runs[] | select(.updated_at >= "'"${started}"'") | .id' 2>/dev/null || true); do
+                gh api "repos/${REPO}/actions/runs/${rid}/jobs?per_page=100" \
+                  --jq '.jobs[] | select(.runner_name != null and (.runner_name | startswith("ephemeral-'"${GITHUB_RUN_ID}"'-"))) | "\(.runner_name)\t\(.id)\t\(.name)\t\(.html_url)"' \
+                  2>/dev/null >> "$SPIN_ROOT/fallback.tmp" || true
+              done
               page=$((page + 1))
             done
-          }
-          publish() {
-            [ -s "$SPIN_ROOT/matches.tmp" ] || return 0
-            sort -u "$SPIN_ROOT/matches.tmp" -o "$SPIN_ROOT/matches.tmp"
+            [ -s "$SPIN_ROOT/fallback.tmp" ] || return 0
             while IFS=$'\t' read -r rn jid name url; do
-              [ -n "$rn" ] || continue
               n=${rn##*-}
               if [ ! -s "$SPIN_ROOT/job-$n" ]; then
                 printf '%s\t%s\t%s\n' "$jid" "$name" "$url" > "$SPIN_ROOT/job-$n"
                 echo "[r${n}] ${name} -> ${url}"
               fi
-            done < "$SPIN_ROOT/matches.tmp"
+            done < "$SPIN_ROOT/fallback.tmp"
           }
-          collect() {
-            for rid in $(run_ids "$1" "$2"); do
-              gh api "repos/${REPO}/actions/runs/${rid}/jobs?per_page=100" \
-                --jq '.jobs[] | select(.runner_name != null and (.runner_name | startswith("ephemeral-'"${GITHUB_RUN_ID}"'-"))) | "\(.runner_name)\t\(.id)\t\(.name)\t\(.html_url)"' \
-                2>/dev/null >> "$SPIN_ROOT/matches.tmp" || true
-            done
-            publish
-          }
+          rm -f "$SPIN_ROOT/fallback.tmp"
           while :; do
             missing=0
             i=1
             while [ "$i" -le "$COUNT" ]; do
+              if [ ! -s "$SPIN_ROOT/job-$i" ] && [ -s "$SPIN_ROOT/jobid-$i" ]; then
+                jid=$(cat "$SPIN_ROOT/jobid-$i")
+                IFS=$'\t' read -r name url <<<"$(gh api "repos/${REPO}/actions/jobs/${jid}" --jq '"\(.name)\t\(.html_url)"' 2>/dev/null || true)"
+                if [ -n "${name:-}" ]; then
+                  printf '%s\t%s\t%s\n' "$jid" "$name" "$url" > "$SPIN_ROOT/job-$i"
+                  echo "[r${i}] ${name} -> ${url}"
+                fi
+              fi
               [ -s "$SPIN_ROOT/job-$i" ] || missing=1
               i=$((i + 1))
             done
             [ "$missing" = 0 ] && break
             [ "$SECONDS" -ge "$deadline" ] && break
-            collect "status=in_progress" 1
             alldone=1
             i=1
             while [ "$i" -le "$COUNT" ]; do
@@ -275,8 +276,8 @@ jobs:
               i=$((i + 1))
             done
             if [ "$alldone" = 1 ]; then
-              # Short jobs can finish between polls; look through the runs they left behind.
-              collect "status=completed" 5
+              # Very short jobs can end before their id is seen; find them by runner name instead.
+              find_by_runner_name
               break
             fi
             sleep 1
