@@ -154,20 +154,13 @@ jobs:
           # The job's own environment names the workflow run it belongs to, which the diag log does
           # not; read it from a step process of this runner so the job can be found by runner name.
           find_job_env() {
-            for p in $(pgrep -f "Runner.Worker" 2>/dev/null); do
-              case "$(readlink "/proc/$p/cwd" 2>/dev/null)" in "$dir"|"$dir"/*) ;; *) continue ;; esac
-              queue="$p"
-              while [ -n "$queue" ]; do
-                cur=${queue%% *}
-                queue=${queue#"$cur"}
-                for c in $(pgrep -P "$cur" 2>/dev/null); do queue="$queue $c"; done
-                [ -r "/proc/$cur/environ" ] || continue
-                tr '\0' '\n' < "/proc/$cur/environ" > "$SPIN_ROOT/env.$cur"
-                run_id=$(sed -n 's/^GITHUB_RUN_ID=//p' "$SPIN_ROOT/env.$cur" | head -1)
-                repo=$(sed -n 's/^GITHUB_REPOSITORY=//p' "$SPIN_ROOT/env.$cur" | head -1)
-                rm -f "$SPIN_ROOT/env.$cur"
-                [ -n "$run_id" ] && [ -n "$repo" ] && { printf '%s\t%s' "$run_id" "$repo"; return; }
-              done
+            for p in $(pgrep -f "$dir/_work/" 2>/dev/null); do
+              [ -r "/proc/$p/environ" ] || continue
+              tr '\0' '\n' < "/proc/$p/environ" > "$SPIN_ROOT/env.$p"
+              run_id=$(sed -n 's/^GITHUB_RUN_ID=//p' "$SPIN_ROOT/env.$p" | head -1)
+              repo=$(sed -n 's/^GITHUB_REPOSITORY=//p' "$SPIN_ROOT/env.$p" | head -1)
+              rm -f "$SPIN_ROOT/env.$p"
+              [ -n "$run_id" ] && [ -n "$repo" ] && { printf '%s\t%s\n' "$run_id" "$repo"; return; }
             done
           }
           (
@@ -233,7 +226,7 @@ jobs:
             i=1
             while [ "$i" -le "$COUNT" ]; do
               if [ ! -s "$SPIN_ROOT/job-$i" ] && [ -s "$SPIN_ROOT/run-$i" ]; then
-                IFS=$'\t' read -r job_run job_repo < "$SPIN_ROOT/run-$i"
+                IFS=$'\t' read -r job_run job_repo < "$SPIN_ROOT/run-$i" || true
                 gh api "repos/${job_repo}/actions/runs/${job_run}/jobs?per_page=100" \
                   --jq '.jobs[] | select(.runner_name != null and (.runner_name | startswith("ephemeral-'"${GITHUB_RUN_ID}"'-"))) | "\(.runner_name)\t\(.id)\t\(.name)\t\(.html_url)"' \
                   2>/dev/null >> "$SPIN_ROOT/fallback.tmp" || true
