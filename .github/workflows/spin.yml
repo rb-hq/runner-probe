@@ -199,7 +199,7 @@ jobs:
           # scanned; a run is looked at again whenever its updated_at moves.
           scan_runners() {
             page=1
-            while [ "$page" -le 2 ]; do
+            while [ "$page" -le "${1:-1}" ]; do
               for key in $(gh api "repos/${REPO}/actions/runs?per_page=100&page=${page}" --jq '.workflow_runs[] | select(.updated_at >= "'"${started}"'") | "\(.id):\(.updated_at)"' 2>/dev/null || true); do
                 case " $(cat "$SPIN_ROOT/scanned.tmp" 2>/dev/null) " in *" $key "*) continue ;; esac
                 echo "$key" >> "$SPIN_ROOT/scanned.tmp"
@@ -230,7 +230,7 @@ jobs:
             done
             [ "$missing" = 0 ] && break
             [ "$SECONDS" -ge "$deadline" ] && break
-            [ $((ticks % 3)) -eq 0 ] && scan_runners
+            [ $((ticks % 3)) -eq 0 ] && scan_runners 1
             ticks=$((ticks + 1))
             alldone=1
             i=1
@@ -239,8 +239,8 @@ jobs:
               i=$((i + 1))
             done
             if [ "$alldone" = 1 ]; then
-              # A job that ended before its run's updated_at moved still needs this final look.
-              scan_runners
+              # A job taken from a run created before this spin can sit beyond the first page.
+              scan_runners 5
               break
             fi
             sleep 1
