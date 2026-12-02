@@ -18,16 +18,24 @@ on:
           - ubuntu-26.04-arm
           - macos-26-intel
           - xcode-27
+      repo:
+        description: repository whose runs the ephemeral runners serve, used for deeplink discovery
+        required: true
+        default: promplate/platform
+        type: string
 
 jobs:
   spin:
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 60
+    env:
+      ADMIN_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
+      GH_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
+      COUNT: ${{ inputs.count }}
+      REPO: ${{ inputs.repo }}
+      SPIN_ROOT: ${{ runner.temp }}/spin
     steps:
       - name: start ephemeral promplate runners
-        env:
-          ADMIN_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
-          COUNT: ${{ inputs.count }}
         run: |
           set -euo pipefail
           case "$COUNT" in ''|*[!0-9]*) echo "count must be an integer 1-20" >&2; exit 1;; esac
@@ -39,7 +47,10 @@ jobs:
             Darwin/arm64) pkg=osx-arm64 ;;
             *) echo "unsupported platform $(uname -s)/$(uname -m)" >&2; exit 1 ;;
           esac
+          mkdir -p "$SPIN_ROOT"
+          date -u +%Y-%m-%dT%H:%M:%SZ > "$SPIN_ROOT/started_at"
           # Best-effort redaction: this log is public, so scrub common secret shapes before forwarding.
+          cat > "$SPIN_ROOT/lib.sh" <<'LIB'
           redact() {
             perl -pe 'BEGIN{$|=1}
               s/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED-GH-TOKEN]/g;
@@ -54,18 +65,20 @@ jobs:
             '
           }
           tag() { awk -v tag="[r$1] " '{ print tag $0; fflush() }'; }
+          LIB
           # gh-mcp is spawned through uvx; the review action installs uv under RUNNER_TEMP, which Codex
           # sometimes fails to resolve, so put a system-wide uv/uvx on PATH before any job starts.
           if ! command -v uvx >/dev/null 2>&1; then
             curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh >/dev/null
           fi
           ver=2.338.2
-          curl -fsSL -o /tmp/runner.tar.gz "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
+          curl -fsSL -o "$SPIN_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
           i=1
           while [ "$i" -le "$COUNT" ]; do
             dir="$HOME/eph-r${i}"
-            mkdir -p "$dir"
-            tar xzf /tmp/runner.tar.gz -C "$dir"
+            rm -rf "$dir"
+            mkdir -p "$dir/_log"
+            tar xzf "$SPIN_ROOT/runner.tar.gz" -C "$dir"
             tok=$(curl -fsS -X POST \
               -H "authorization: Bearer ${ADMIN_TOKEN}" \
               -H "accept: application/vnd.github+json" \
@@ -76,30 +89,126 @@ jobs:
               ./config.sh --url https://github.com/promplate --token "$tok" \
                 --ephemeral --unattended --replace \
                 --name "ephemeral-${GITHUB_RUN_ID}-${i}" \
-                --labels ephemeral
-              # PagingLogger spools the real step transcript to _diag/pages/<timeline>_<record>_<page>.log,
-              # flushing as its buffers fill, so tailing those pages reproduces the official job log.
-              touch "$dir/.forward"
-              (
-                seen=""; pids=""
-                trap 'kill $pids 2>/dev/null' EXIT
-                while [ -e "$dir/.forward" ]; do
-                  for f in "$dir"/_diag/pages/*.log; do
-                    [ -e "$f" ] || continue
-                    case " $seen " in *" $f "*) ;; *) seen="$seen $f"; tail -n +1 -F "$f" 2>/dev/null & pids="$pids $!" ;; esac
-                  done
-                  sleep 0.5
-                done
-              ) | redact | tag "$i" &
-              fwd=$!
-              ./run.sh 2>&1 | redact | tag "$i"
-              rm -f "$dir/.forward"
-              sleep 2
-              kill "$fwd" 2>/dev/null || true
-            ) &
-            echo "[r${i}] registered as ephemeral-${GITHUB_RUN_ID}-${i}"
+                --labels ephemeral >/dev/null
+            )
+            cat > "$dir/worker.sh" <<'WORKER'
+          #!/bin/bash
+          dir="$1"; i="$2"
+          source "$SPIN_ROOT/lib.sh"
+          cd "$dir" || exit 1
+          rm -f .done
+          touch .forward
+          # PagingLogger spools the real step transcript to _diag/pages/<timeline>_<record>_<page>.log,
+          # flushing as its buffers fill, so tailing those pages reproduces the official job log.
+          (
+            seen=""; pids=""
+            trap 'kill $pids 2>/dev/null' EXIT
+            while [ -e .forward ]; do
+              for f in "$PWD"/_diag/pages/*.log; do
+                [ -e "$f" ] || continue
+                case " $seen " in *" $f "*) ;; *) seen="$seen $f"; tail -n +1 -F "$f" 2>/dev/null & pids="$pids $!" ;; esac
+              done
+              sleep 0.5
+            done
+          ) | redact >> "$dir/_log/transcript.log" &
+          ./run.sh 2>&1 | redact >> "$dir/_log/transcript.log"
+          rm -f .forward
+          sleep 2
+          touch .done
+          WORKER
+            nohup bash "$dir/worker.sh" "$dir" "$i" >/dev/null 2>&1 &
+            echo $! > "$SPIN_ROOT/worker-$i.pid"
             i=$((i + 1))
           done
-          echo "waiting for ${COUNT} runners to take one job each"
-          wait
-          echo "all ${COUNT} runners finished their single job"
+          i=1
+          while [ "$i" -le "$COUNT" ]; do
+            n=0
+            until [ -f "$HOME/eph-r${i}/.runner" ]; do
+              sleep 0.5; n=$((n + 1)); [ "$n" -gt 240 ] && break
+            done
+            if [ -f "$HOME/eph-r${i}/.runner" ]; then
+              echo "[r${i}] registered as ephemeral-${GITHUB_RUN_ID}-${i}"
+            else
+              echo "[r${i}] registration timed out"
+            fi
+            i=$((i + 1))
+          done
+
+      - name: print the job links each runner took
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 1500))
+          i=1
+          while [ "$i" -le "$COUNT" ]; do
+            rm -f "$SPIN_ROOT/job-$i" "$SPIN_ROOT/matches.tmp"
+            i=$((i + 1))
+          done
+          while :; do
+            missing=0
+            i=1
+            while [ "$i" -le "$COUNT" ]; do
+              [ -s "$SPIN_ROOT/job-$i" ] || [ -e "$HOME/eph-r${i}/.done" ] || missing=1
+              i=$((i + 1))
+            done
+            [ "$missing" = 0 ] && break
+            [ "$SECONDS" -ge "$deadline" ] && break
+            ids=$(gh api "repos/${REPO}/actions/runs?per_page=100&status=in_progress" --jq '.workflow_runs[].id' 2>/dev/null || true)
+            for rid in $ids; do
+              gh api "repos/${REPO}/actions/runs/${rid}/jobs?per_page=100" \
+                --jq '.jobs[] | select(.runner_name != null and (.runner_name | startswith("ephemeral-'"${GITHUB_RUN_ID}"'-"))) | "\(.runner_name)\t\(.id)\t\(.name)\t\(.html_url)"' \
+                2>/dev/null >> "$SPIN_ROOT/matches.tmp" || true
+            done
+            if [ -s "$SPIN_ROOT/matches.tmp" ]; then
+              sort -u "$SPIN_ROOT/matches.tmp" -o "$SPIN_ROOT/matches.tmp"
+              while IFS=$'\t' read -r rn jid name url; do
+                [ -n "$rn" ] || continue
+                n=${rn##*-}
+                if [ ! -s "$SPIN_ROOT/job-$n" ]; then
+                  printf '%s\t%s\t%s\n' "$jid" "$name" "$url" > "$SPIN_ROOT/job-$n"
+                  echo "[r${n}] ${name} -> ${url}"
+                fi
+              done < "$SPIN_ROOT/matches.tmp"
+            fi
+            sleep 2
+          done
+          i=1
+          while [ "$i" -le "$COUNT" ]; do
+            [ -s "$SPIN_ROOT/job-$i" ] || echo "[r${i}] no job discovered within the window"
+            i=$((i + 1))
+          done
+
+      - name: wait for those jobs concurrently
+        run: |
+          set -euo pipefail
+          tpids=""
+          i=1
+          while [ "$i" -le "$COUNT" ]; do
+            tail -n +1 -F "$HOME/eph-r${i}/_log/transcript.log" 2>/dev/null | awk -v tag="[r${i}] " '{ print tag $0; fflush() }' &
+            tpids="$tpids $!"
+            i=$((i + 1))
+          done
+          wpids=""
+          i=1
+          while [ "$i" -le "$COUNT" ]; do
+            (
+              if [ -s "$SPIN_ROOT/job-$i" ]; then
+                jid=$(cut -f1 "$SPIN_ROOT/job-$i")
+                while :; do
+                  st=$(gh api "repos/${REPO}/actions/jobs/${jid}" --jq .status 2>/dev/null || true)
+                  [ "$st" = completed ] && break
+                  sleep 5
+                done
+                concl=$(gh api "repos/${REPO}/actions/jobs/${jid}" --jq .conclusion 2>/dev/null || true)
+                echo "[r${i}] job ${jid} completed: ${concl}"
+              else
+                while [ ! -e "$HOME/eph-r${i}/.done" ]; do sleep 2; done
+                echo "[r${i}] runner finished without a discovered job"
+              fi
+            ) &
+            wpids="$wpids $!"
+            i=$((i + 1))
+          done
+          for p in $wpids; do wait "$p" || true; done
+          sleep 2
+          for p in $tpids; do kill "$p" 2>/dev/null || true; done
+          echo "all ${COUNT} runners finished"
