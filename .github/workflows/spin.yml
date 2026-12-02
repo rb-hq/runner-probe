@@ -86,17 +86,22 @@ jobs:
             echo "::group::[r$1] $2"
             mux_set "$1"
           }
+          # Keep the literals split so echoing this script does not itself open a group in the log.
+          mux_g="##[gro""up]"
+          mux_e="##[endgro""up]"
+          mux_sa="##[\\start-action"
+          mux_ea="##[\\end-action"
           mux_line() {
             r="$1"; line="$2"
             mux_lock
             case "$line" in
-              *'##[endgroup]'*|*'##[\end-action'*)
+              *"$mux_e"*|*"$mux_ea"*)
                 [ "$(mux_owner)" = "$r" ] && { echo "::endgroup::"; mux_set ""; }
                 ;;
-              *'##[group]'*)
-                mux_switch "$r" "${line#*##[group]}"
+              *"$mux_g"*)
+                mux_switch "$r" "${line#*"$mux_g"}"
                 ;;
-              *'##[\start-action'*)
+              *"$mux_sa"*)
                 mux_switch "$r" "action"
                 ;;
               *)
