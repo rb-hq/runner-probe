@@ -248,6 +248,10 @@ jobs:
               lookup_runner_runs
               scan_runners 1
             fi
+            # Silence looks like a hang while GitHub has not scheduled anything onto these runners.
+            if [ $((ticks % 30)) -eq 0 ]; then
+              echo "[spin] waiting for jobs: $(ls "$SPIN_ROOT"/job-* 2>/dev/null | wc -l)/${COUNT} runners have one"
+            fi
             ticks=$((ticks + 1))
             alldone=1
             i=1
@@ -298,11 +302,9 @@ jobs:
                 concl=$(gh api "repos/${REPO}/actions/jobs/${jid}" --jq .conclusion 2>/dev/null || true)
                 echo "[r${i}] job ${jid} completed: ${concl:-unknown}"
               else
-                while [ ! -e "$HOME/eph-r${i}/.done" ]; do
-                  [ "$SECONDS" -ge "$deadline" ] && break
-                  sleep 2
-                done
-                [ -e "$HOME/eph-r${i}/.done" ] || echo "[r${i}] still idle after the wait window"
+                # Nothing will write .done for a runner that never took a job; waiting here would
+                # only keep the probe alive after its wait window has already passed.
+                [ -e "$HOME/eph-r${i}/.done" ] && echo "[r${i}] runner finished without a discovered job" || echo "[r${i}] no job was taken"
               fi
             ) &
             wpids="$wpids $!"
