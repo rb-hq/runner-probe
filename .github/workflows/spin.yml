@@ -80,10 +80,8 @@ jobs:
             printf '\033[%sm[r%s]\033[0m %s\n' "$c" "$1" "$2"
           }
           LIB
-          # gh-mcp is spawned through uvx; the review action installs uv under RUNNER_TEMP, which Codex
-          # sometimes fails to resolve, so put a system-wide uv/uvx on PATH before any job starts.
-          # The official installer has no download timeout and has hung here, so fetch the pinned
-          # release tarball directly instead.
+          # The review action installs uv itself when missing, but its installer has no download
+          # timeout and has hung here, so fetch the pinned release tarball before any job starts.
           if ! command -v uvx >/dev/null 2>&1; then
             case "$pkg" in
               linux-x64) uv_triple=x86_64-unknown-linux-gnu ;;
@@ -95,26 +93,11 @@ jobs:
             if curl -fsSL --connect-timeout 10 --max-time 120 -o "$SPIN_ROOT/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-${uv_triple}.tar.gz"; then
               sudo mkdir -p /usr/local/bin
               sudo tar xzf "$SPIN_ROOT/uv.tar.gz" -C /usr/local/bin --strip-components=1
-              # Codex may spawn MCP servers with a reduced PATH; /usr/bin is in every fallback.
-              sudo ln -sf /usr/local/bin/uv /usr/bin/uv
-              sudo ln -sf /usr/local/bin/uvx /usr/bin/uvx
               echo "uv installed"
             else
               echo "uv download failed; jobs that need uvx may fail"
             fi
           fi
-          # Diagnose Codex's MCP spawn: log every PATH lookup of uvx/gh it makes.
-          mkdir -p "$SPIN_ROOT/bin"
-          for tool in uvx gh; do
-            real=$(command -v "$tool" || true)
-            cat > "$SPIN_ROOT/bin/$tool" <<SHIM
-          #!/bin/bash
-          echo "\$(date -u +%FT%TZ) $tool \$*" >> "$SPIN_ROOT/shim.log"
-          exec "$real" "\$@"
-          SHIM
-            chmod +x "$SPIN_ROOT/bin/$tool"
-          done
-          echo "shim uvx=$(command -v uvx || true) gh=$(command -v gh || true)"
           ver=2.338.2
           echo "downloading actions runner ${pkg}"
           curl -fsSL --connect-timeout 10 --max-time 180 -o "$SPIN_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
@@ -146,7 +129,6 @@ jobs:
           dir="$1"; i="$2"
           source "$SPIN_ROOT/lib.sh"
           cd "$dir" || exit 1
-          echo "worker PATH=$PATH" >> "$dir/_log/transcript.log"
           rm -f .done
           touch .forward
           # PagingLogger spools the real step transcript to _diag/pages/<timeline>_<record>_<page>.log,
@@ -190,7 +172,7 @@ jobs:
           touch .done
           WORKER
             echo "[r${i}] configured"
-            nohup env PATH="$SPIN_ROOT/bin:$PATH" bash "$dir/worker.sh" "$dir" "$i" >/dev/null 2>&1 &
+            nohup bash "$dir/worker.sh" "$dir" "$i" >/dev/null 2>&1 &
             echo $! > "$SPIN_ROOT/worker-$i.pid"
             ) &
             pids="$pids $!"
@@ -297,9 +279,6 @@ jobs:
             tpids="$tpids $!"
             i=$((i + 1))
           done
-          touch "$SPIN_ROOT/shim.log"
-          tail -n +1 -F "$SPIN_ROOT/shim.log" 2>/dev/null | while IFS= read -r line; do printf '\033[90m[shim]\033[0m %s\n' "$line"; done &
-          tpids="$tpids $!"
           deadline=$((SECONDS + 1500))
           wpids=""
           i=1
