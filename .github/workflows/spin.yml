@@ -164,6 +164,7 @@ jobs:
                 --name "ephemeral-${GITHUB_RUN_ID}-${i}" \
                 --labels ephemeral >/dev/null
             )
+            echo "[r${i}] registered as ephemeral-${GITHUB_RUN_ID}-${i}"
             cat > "$dir/worker.sh" <<'WORKER'
           #!/bin/bash
           dir="$1"; i="$2"
@@ -199,19 +200,6 @@ jobs:
             echo "[r${i}] configured"
             nohup bash "$dir/worker.sh" "$dir" "$i" >/dev/null 2>&1 &
             echo $! > "$SPIN_ROOT/worker-$i.pid"
-            i=$((i + 1))
-          done
-          i=1
-          while [ "$i" -le "$COUNT" ]; do
-            n=0
-            until [ -f "$HOME/eph-r${i}/.runner" ]; do
-              sleep 0.5; n=$((n + 1)); [ "$n" -gt 240 ] && break
-            done
-            if [ -f "$HOME/eph-r${i}/.runner" ]; then
-              echo "[r${i}] registered as ephemeral-${GITHUB_RUN_ID}-${i}"
-            else
-              echo "[r${i}] registration timed out"
-            fi
             i=$((i + 1))
           done
 
