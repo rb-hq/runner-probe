@@ -22,6 +22,20 @@ jobs:
           set -euo pipefail
           case "$COUNT" in ''|*[!0-9]*) echo "count must be an integer 1-20" >&2; exit 1;; esac
           if [ "$COUNT" -lt 1 ] || [ "$COUNT" -gt 20 ]; then echo "count must be an integer 1-20" >&2; exit 1; fi
+          # Best-effort redaction: this log is public, so scrub common secret shapes before forwarding.
+          redact() {
+            perl -pe 'BEGIN{$|=1}
+              s/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED-GH-TOKEN]/g;
+              s/github_pat_[A-Za-z0-9_]{20,}/[REDACTED-GH-TOKEN]/g;
+              s/\b(sk-[A-Za-z0-9_-]{16,})/[REDACTED-KEY]/g;
+              s/\bAKIA[0-9A-Z]{16}\b/[REDACTED-KEY]/g;
+              s/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/[REDACTED-JWT]/g;
+              s/(Bearer\s+)[A-Za-z0-9._~+\/=-]{12,}/$1[REDACTED]/gi;
+              s/(-----BEGIN [A-Z ]*PRIVATE KEY-----).*/$1 [REDACTED]/g;
+              s/^[A-Za-z0-9+\/]{60,}={0,2}$/[REDACTED-BASE64]/;
+              s/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/[REDACTED-EMAIL]/g;
+            '
+          }
           ver=2.338.2
           curl -fsSL -o /tmp/runner.tar.gz "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-linux-x64-${ver}.tar.gz"
           for i in $(seq 1 "$COUNT"); do
@@ -39,7 +53,14 @@ jobs:
                 --ephemeral --unattended --replace \
                 --name "ephemeral-${GITHUB_RUN_ID}-${i}" \
                 --labels ephemeral,ubuntu-26.04
-              ./run.sh 2>&1 | sed -u "s/^/[r${i}] /"
+              (
+                for _ in $(seq 1 120); do compgen -G "$dir/_diag/Worker_*.log" >/dev/null && break; sleep 1; done
+                tail -n +1 -F "$dir"/_diag/Worker_*.log 2>/dev/null | redact | sed -u "s/^/[r${i}] /"
+              ) &
+              fwd=$!
+              ./run.sh 2>&1 | redact | sed -u "s/^/[r${i}] /"
+              sleep 2
+              kill "$fwd" 2>/dev/null || true
             ) &
             echo "[r${i}] registered as ephemeral-${GITHUB_RUN_ID}-${i}"
           done
