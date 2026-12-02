@@ -36,6 +36,17 @@ jobs:
               s/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/[REDACTED-EMAIL]/g;
             '
           }
+          # The runner writes its own internals into Worker_*.log too, most notably a full dump of the
+          # job message (parsed workflow + expression ASTs). Keep only the step transcript lines.
+          forward() {
+            awk '
+              /Job message:[ ]*$/ { skip = 1; next }
+              skip && /^}[ ]*$/ { skip = 0; next }
+              skip { next }
+              /^\[[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9:]+Z (TRACE|DEBUG|INFO|WARN|ERROR) [A-Za-z]+\]/ { next }
+              { print }
+            '
+          }
           ver=2.338.2
           curl -fsSL -o /tmp/runner.tar.gz "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-linux-x64-${ver}.tar.gz"
           for i in $(seq 1 "$COUNT"); do
@@ -55,7 +66,7 @@ jobs:
                 --labels ephemeral,ubuntu-26.04
               (
                 for _ in $(seq 1 120); do compgen -G "$dir/_diag/Worker_*.log" >/dev/null && break; sleep 1; done
-                tail -n +1 -F "$dir"/_diag/Worker_*.log 2>/dev/null | redact | sed -u "s/^/[r${i}] /"
+                tail -n +1 -F "$dir"/_diag/Worker_*.log 2>/dev/null | forward | redact | sed -u "s/^/[r${i}] /"
               ) &
               fwd=$!
               ./run.sh 2>&1 | redact | sed -u "s/^/[r${i}] /"
