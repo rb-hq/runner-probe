@@ -259,6 +259,9 @@ jobs:
               if [ ! -s "$SPIN_ROOT/job-$i" ] && [ -s "$SPIN_ROOT/jobid-$i" ]; then
                 jid=$(cat "$SPIN_ROOT/jobid-$i")
                 IFS=$'\t' read -r name url <<<"$(gh api "repos/${REPO}/actions/jobs/${jid}" --jq '"\(.name)\t\(.html_url)"' 2>/dev/null || true)"
+                # A job taken from another repository answers 404 with a JSON body; only a real
+                # html_url means this runner's job is readable here.
+                case "${url:-}" in https://*) ;; *) name=""; url="" ;; esac
                 if [ -n "${name:-}" ]; then
                   printf '%s\t%s\t%s\n' "$jid" "$name" "$url" > "$SPIN_ROOT/job-$i"
                   echo "[r${i}] ${name} -> ${url}"
