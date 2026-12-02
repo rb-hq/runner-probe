@@ -33,7 +33,6 @@ jobs:
       GH_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
       COUNT: ${{ inputs.count }}
       REPO: ${{ inputs.repo }}
-      SPIN_ROOT: ${{ runner.temp }}/spin
     steps:
       - name: start ephemeral promplate runners
         run: |
@@ -47,6 +46,9 @@ jobs:
             Darwin/arm64) pkg=osx-arm64 ;;
             *) echo "unsupported platform $(uname -s)/$(uname -m)" >&2; exit 1 ;;
           esac
+          SPIN_ROOT="$RUNNER_TEMP/spin"
+          export SPIN_ROOT
+          echo "SPIN_ROOT=$SPIN_ROOT" >> "$GITHUB_ENV"
           mkdir -p "$SPIN_ROOT"
           date -u +%Y-%m-%dT%H:%M:%SZ > "$SPIN_ROOT/started_at"
           # Best-effort redaction: this log is public, so scrub common secret shapes before forwarding.
