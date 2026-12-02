@@ -304,22 +304,30 @@ jobs:
           touch "$SPIN_ROOT/shim.log"
           tail -n +1 -F "$SPIN_ROOT/shim.log" 2>/dev/null | while IFS= read -r line; do echo "[shim] $line"; done &
           tpids="$tpids $!"
+          deadline=$((SECONDS + 1500))
           wpids=""
           i=1
           while [ "$i" -le "$COUNT" ]; do
             (
               if [ -s "$SPIN_ROOT/job-$i" ]; then
                 jid=$(cut -f1 "$SPIN_ROOT/job-$i")
+                # An org runner can also take jobs from other repositories, whose ids this token
+                # cannot read; stop once this runner has exited instead of polling forever.
                 while :; do
                   st=$(gh api "repos/${REPO}/actions/jobs/${jid}" --jq .status 2>/dev/null || true)
                   [ "$st" = completed ] && break
+                  [ -e "$HOME/eph-r${i}/.done" ] && break
+                  [ "$SECONDS" -ge "$deadline" ] && break
                   sleep 5
                 done
                 concl=$(gh api "repos/${REPO}/actions/jobs/${jid}" --jq .conclusion 2>/dev/null || true)
-                echo "[r${i}] job ${jid} completed: ${concl}"
+                echo "[r${i}] job ${jid} completed: ${concl:-unknown}"
               else
-                while [ ! -e "$HOME/eph-r${i}/.done" ]; do sleep 2; done
-                echo "[r${i}] runner finished without a discovered job"
+                while [ ! -e "$HOME/eph-r${i}/.done" ]; do
+                  [ "$SECONDS" -ge "$deadline" ] && break
+                  sleep 2
+                done
+                [ -e "$HOME/eph-r${i}/.done" ] || echo "[r${i}] still idle after the wait window"
               fi
             ) &
             wpids="$wpids $!"
