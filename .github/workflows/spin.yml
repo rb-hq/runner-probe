@@ -157,7 +157,6 @@ jobs:
             while [ -e .forward ]; do
               if [ -z "$jobid" ]; then
                 jobid=$(grep -ho '"jobId": "[^"]*"' "$PWD"/_diag/Worker_*.log 2>/dev/null | head -1 | cut -d'"' -f4)
-                [ -z "$jobid" ] || echo "$jobid" > "$SPIN_ROOT/jobid-$i"
               fi
               for f in "$PWD"/_diag/pages/*.log; do
                 [ -e "$f" ] || continue
@@ -194,17 +193,16 @@ jobs:
             rm -f "$SPIN_ROOT/job-$i" "$SPIN_ROOT/jobid-$i"
             i=$((i + 1))
           done
-          # The worker writes each runner's job id as soon as its diag log names it. Searching runs
-          # instead misses jobs whose run was created before this spin and stays open afterwards.
-          find_by_runner_name() {
-            page=1
-            while [ "$page" -le 5 ]; do
-              for rid in $(gh api "repos/${REPO}/actions/runs?per_page=100&status=completed&page=${page}" --jq '.workflow_runs[] | select(.updated_at >= "'"${started}"'") | .id' 2>/dev/null || true); do
+          # The diag log names a job by a GUID, not by the numeric id the API accepts, so a job is
+          # found through this run's unique runner name instead. Its workflow run may be created
+          # before this spin and stay open after the job ends, so both statuses are scanned.
+          scan_runners() {
+            for st in in_progress completed; do
+              for rid in $(gh api "repos/${REPO}/actions/runs?per_page=100&status=${st}&page=1" --jq '.workflow_runs[] | select(.updated_at >= "'"${started}"'") | .id' 2>/dev/null || true); do
                 gh api "repos/${REPO}/actions/runs/${rid}/jobs?per_page=100" \
                   --jq '.jobs[] | select(.runner_name != null and (.runner_name | startswith("ephemeral-'"${GITHUB_RUN_ID}"'-"))) | "\(.runner_name)\t\(.id)\t\(.name)\t\(.html_url)"' \
                   2>/dev/null >> "$SPIN_ROOT/fallback.tmp" || true
               done
-              page=$((page + 1))
             done
             [ -s "$SPIN_ROOT/fallback.tmp" ] || return 0
             while IFS=$'\t' read -r rn jid name url; do
@@ -214,28 +212,21 @@ jobs:
                 echo "[r${n}] ${name} -> ${url}"
               fi
             done < "$SPIN_ROOT/fallback.tmp"
+            sort -u "$SPIN_ROOT/fallback.tmp" -o "$SPIN_ROOT/fallback.tmp"
           }
           rm -f "$SPIN_ROOT/fallback.tmp"
+          ticks=0
           while :; do
             missing=0
             i=1
             while [ "$i" -le "$COUNT" ]; do
-              if [ ! -s "$SPIN_ROOT/job-$i" ] && [ -s "$SPIN_ROOT/jobid-$i" ]; then
-                jid=$(cat "$SPIN_ROOT/jobid-$i")
-                IFS=$'\t' read -r name url <<<"$(gh api "repos/${REPO}/actions/jobs/${jid}" --jq '"\(.name)\t\(.html_url)"' 2>/dev/null || true)"
-                # A job taken from another repository answers 404 with a JSON body; only a real
-                # html_url means this runner's job is readable here.
-                case "${url:-}" in https://*) ;; *) name=""; url="" ;; esac
-                if [ -n "${name:-}" ]; then
-                  printf '%s\t%s\t%s\n' "$jid" "$name" "$url" > "$SPIN_ROOT/job-$i"
-                  echo "[r${i}] ${name} -> ${url}"
-                fi
-              fi
               [ -s "$SPIN_ROOT/job-$i" ] || missing=1
               i=$((i + 1))
             done
             [ "$missing" = 0 ] && break
             [ "$SECONDS" -ge "$deadline" ] && break
+            [ $((ticks % 3)) -eq 0 ] && scan_runners
+            ticks=$((ticks + 1))
             alldone=1
             i=1
             while [ "$i" -le "$COUNT" ]; do
@@ -243,8 +234,8 @@ jobs:
               i=$((i + 1))
             done
             if [ "$alldone" = 1 ]; then
-              # Very short jobs can end before their id is seen; find them by runner name instead.
-              find_by_runner_name
+              # A job that ended before its run's updated_at moved still needs this final look.
+              scan_runners
               break
             fi
             sleep 1
