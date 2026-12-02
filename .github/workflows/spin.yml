@@ -151,12 +151,34 @@ jobs:
           touch .forward
           # PagingLogger spools the real step transcript to _diag/pages/<timeline>_<record>_<page>.log,
           # flushing as its buffers fill, so tailing those pages reproduces the official job log.
+          # The job's own environment names the workflow run it belongs to, which the diag log does
+          # not; read it from a step process of this runner so the job can be found by runner name.
+          find_job_env() {
+            for p in $(pgrep -f "Runner.Worker" 2>/dev/null); do
+              case "$(readlink "/proc/$p/cwd" 2>/dev/null)" in "$dir"|"$dir"/*) ;; *) continue ;; esac
+              queue="$p"
+              while [ -n "$queue" ]; do
+                cur=${queue%% *}
+                queue=${queue#"$cur"}
+                for c in $(pgrep -P "$cur" 2>/dev/null); do queue="$queue $c"; done
+                [ -r "/proc/$cur/environ" ] || continue
+                tr '\0' '\n' < "/proc/$cur/environ" > "$SPIN_ROOT/env.$cur"
+                run_id=$(sed -n 's/^GITHUB_RUN_ID=//p' "$SPIN_ROOT/env.$cur" | head -1)
+                repo=$(sed -n 's/^GITHUB_REPOSITORY=//p' "$SPIN_ROOT/env.$cur" | head -1)
+                rm -f "$SPIN_ROOT/env.$cur"
+                [ -n "$run_id" ] && [ -n "$repo" ] && { printf '%s\t%s' "$run_id" "$repo"; return; }
+              done
+            done
+          }
           (
             seen=""; pids=""; jobid=""
             trap 'kill $pids 2>/dev/null' EXIT
             while [ -e .forward ]; do
               if [ -z "$jobid" ]; then
                 jobid=$(grep -ho '"jobId": "[^"]*"' "$PWD"/_diag/Worker_*.log 2>/dev/null | head -1 | cut -d'"' -f4)
+              fi
+              if [ -n "$jobid" ] && [ ! -s "$SPIN_ROOT/run-$i" ]; then
+                find_job_env > "$SPIN_ROOT/run-$i" || rm -f "$SPIN_ROOT/run-$i"
               fi
               for f in "$PWD"/_diag/pages/*.log; do
                 [ -e "$f" ] || continue
@@ -193,10 +215,35 @@ jobs:
             rm -f "$SPIN_ROOT/job-$i" "$SPIN_ROOT/jobid-$i"
             i=$((i + 1))
           done
-          # The diag log names a job by a GUID, not by the numeric id the API accepts, so a job is
-          # found through this run's unique runner name instead. Its workflow run can be created
-          # before this spin and stay open after the job ends, so any run touched since the start is
-          # scanned; a run is looked at again whenever its updated_at moves.
+          publish_matches() {
+            [ -s "$SPIN_ROOT/fallback.tmp" ] || return 0
+            while IFS=$'\t' read -r rn jid name url; do
+              case "$rn" in ephemeral-*) ;; *) continue ;; esac
+              n=${rn##*-}
+              if [ ! -s "$SPIN_ROOT/job-$n" ]; then
+                printf '%s\t%s\t%s\n' "$jid" "$name" "$url" > "$SPIN_ROOT/job-$n"
+                echo "[r${n}] ${name} -> ${url}"
+              fi
+            done < "$SPIN_ROOT/fallback.tmp"
+            sort -u "$SPIN_ROOT/fallback.tmp" -o "$SPIN_ROOT/fallback.tmp"
+          }
+          # The fastest path: the worker read GITHUB_RUN_ID and GITHUB_REPOSITORY from the running
+          # step, so this runner's job is one run lookup away whatever its age.
+          lookup_runner_runs() {
+            i=1
+            while [ "$i" -le "$COUNT" ]; do
+              if [ ! -s "$SPIN_ROOT/job-$i" ] && [ -s "$SPIN_ROOT/run-$i" ]; then
+                IFS=$'\t' read -r job_run job_repo < "$SPIN_ROOT/run-$i"
+                gh api "repos/${job_repo}/actions/runs/${job_run}/jobs?per_page=100" \
+                  --jq '.jobs[] | select(.runner_name != null and (.runner_name | startswith("ephemeral-'"${GITHUB_RUN_ID}"'-"))) | "\(.runner_name)\t\(.id)\t\(.name)\t\(.html_url)"' \
+                  2>/dev/null >> "$SPIN_ROOT/fallback.tmp" || true
+              fi
+              i=$((i + 1))
+            done
+            publish_matches
+          }
+          # Fallback for runners whose step environment cannot be read (macOS): the diag log names a
+          # job by a GUID, so find it by this run's unique runner name across recently updated runs.
           scan_runners() {
             page=1
             while [ "$page" -le "${1:-1}" ]; do
@@ -209,15 +256,7 @@ jobs:
               done
               page=$((page + 1))
             done
-            [ -s "$SPIN_ROOT/fallback.tmp" ] || return 0
-            while IFS=$'\t' read -r rn jid name url; do
-              n=${rn##*-}
-              if [ ! -s "$SPIN_ROOT/job-$n" ]; then
-                printf '%s\t%s\t%s\n' "$jid" "$name" "$url" > "$SPIN_ROOT/job-$n"
-                echo "[r${n}] ${name} -> ${url}"
-              fi
-            done < "$SPIN_ROOT/fallback.tmp"
-            sort -u "$SPIN_ROOT/fallback.tmp" -o "$SPIN_ROOT/fallback.tmp"
+            publish_matches
           }
           rm -f "$SPIN_ROOT/fallback.tmp" "$SPIN_ROOT/scanned.tmp"
           ticks=0
@@ -230,7 +269,10 @@ jobs:
             done
             [ "$missing" = 0 ] && break
             [ "$SECONDS" -ge "$deadline" ] && break
-            [ $((ticks % 3)) -eq 0 ] && scan_runners 1
+            if [ $((ticks % 3)) -eq 0 ]; then
+              lookup_runner_runs
+              scan_runners 1
+            fi
             ticks=$((ticks + 1))
             alldone=1
             i=1
