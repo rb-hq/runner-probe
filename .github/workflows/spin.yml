@@ -67,6 +67,51 @@ jobs:
             '
           }
           tag() { awk -v tag="[r$1] " '{ print tag $0; fflush() }'; }
+          # GitHub renders ::group::/::endgroup:: as collapsible blocks, but several runners write into
+          # one stream and their markers would interleave into invalid nesting. The lock keeps one
+          # owner at a time: switching owners closes the open block, and the new owner opens its own.
+          mux_lock() {
+            n=0
+            while ! mkdir "$SPIN_ROOT/mux.lock" 2>/dev/null; do
+              n=$((n + 1)); [ "$n" -gt 600 ] && rmdir "$SPIN_ROOT/mux.lock" 2>/dev/null
+              sleep 0.05
+            done
+          }
+          mux_unlock() { rmdir "$SPIN_ROOT/mux.lock" 2>/dev/null || true; }
+          mux_owner() { cat "$SPIN_ROOT/mux.owner" 2>/dev/null || true; }
+          mux_set() { printf '%s' "$1" > "$SPIN_ROOT/mux.owner"; }
+          mux_switch() {
+            cur=$(mux_owner)
+            [ -n "$cur" ] && [ "$cur" != "$1" ] && echo "::endgroup::"
+            echo "::group::[r$1] $2"
+            mux_set "$1"
+          }
+          mux_line() {
+            r="$1"; line="$2"
+            mux_lock
+            case "$line" in
+              *'##[endgroup]'*|*'##[\end-action'*)
+                [ "$(mux_owner)" = "$r" ] && { echo "::endgroup::"; mux_set ""; }
+                ;;
+              *'##[group]'*)
+                mux_switch "$r" "${line#*##[group]}"
+                ;;
+              *'##[\start-action'*)
+                mux_switch "$r" "action"
+                ;;
+              *)
+                [ "$(mux_owner)" = "$r" ] || mux_switch "$r" "output"
+                echo "[r$r] $line"
+                ;;
+            esac
+            mux_unlock
+          }
+          mux_close_all() {
+            mux_lock
+            [ -n "$(mux_owner)" ] && echo "::endgroup::"
+            mux_set ""
+            mux_unlock
+          }
           LIB
           # gh-mcp is spawned through uvx; the review action installs uv under RUNNER_TEMP, which Codex
           # sometimes fails to resolve, so put a system-wide uv/uvx on PATH before any job starts.
@@ -139,39 +184,60 @@ jobs:
       - name: print the job links each runner took
         run: |
           set -euo pipefail
+          started=$(cat "$SPIN_ROOT/started_at")
           deadline=$((SECONDS + 1500))
           i=1
           while [ "$i" -le "$COUNT" ]; do
-            rm -f "$SPIN_ROOT/job-$i" "$SPIN_ROOT/matches.tmp"
+            rm -f "$SPIN_ROOT/job-$i"
             i=$((i + 1))
           done
-          while :; do
-            missing=0
-            i=1
-            while [ "$i" -le "$COUNT" ]; do
-              [ -s "$SPIN_ROOT/job-$i" ] || [ -e "$HOME/eph-r${i}/.done" ] || missing=1
-              i=$((i + 1))
-            done
-            [ "$missing" = 0 ] && break
-            [ "$SECONDS" -ge "$deadline" ] && break
-            ids=$(gh api "repos/${REPO}/actions/runs?per_page=100&status=in_progress" --jq '.workflow_runs[].id' 2>/dev/null || true)
-            for rid in $ids; do
+          rm -f "$SPIN_ROOT/matches.tmp"
+          run_ids() {
+            gh api "repos/${REPO}/actions/runs?per_page=100&$1" \
+              --jq '.workflow_runs[] | select(.updated_at >= "'"${started}"'") | .id' 2>/dev/null || true
+          }
+          publish() {
+            [ -s "$SPIN_ROOT/matches.tmp" ] || return 0
+            sort -u "$SPIN_ROOT/matches.tmp" -o "$SPIN_ROOT/matches.tmp"
+            while IFS=$'\t' read -r rn jid name url; do
+              [ -n "$rn" ] || continue
+              n=${rn##*-}
+              if [ ! -s "$SPIN_ROOT/job-$n" ]; then
+                printf '%s\t%s\t%s\n' "$jid" "$name" "$url" > "$SPIN_ROOT/job-$n"
+                echo "[r${n}] ${name} -> ${url}"
+              fi
+            done < "$SPIN_ROOT/matches.tmp"
+          }
+          collect() {
+            for rid in $(run_ids "$1"); do
               gh api "repos/${REPO}/actions/runs/${rid}/jobs?per_page=100" \
                 --jq '.jobs[] | select(.runner_name != null and (.runner_name | startswith("ephemeral-'"${GITHUB_RUN_ID}"'-"))) | "\(.runner_name)\t\(.id)\t\(.name)\t\(.html_url)"' \
                 2>/dev/null >> "$SPIN_ROOT/matches.tmp" || true
             done
-            if [ -s "$SPIN_ROOT/matches.tmp" ]; then
-              sort -u "$SPIN_ROOT/matches.tmp" -o "$SPIN_ROOT/matches.tmp"
-              while IFS=$'\t' read -r rn jid name url; do
-                [ -n "$rn" ] || continue
-                n=${rn##*-}
-                if [ ! -s "$SPIN_ROOT/job-$n" ]; then
-                  printf '%s\t%s\t%s\n' "$jid" "$name" "$url" > "$SPIN_ROOT/job-$n"
-                  echo "[r${n}] ${name} -> ${url}"
-                fi
-              done < "$SPIN_ROOT/matches.tmp"
+            publish
+          }
+          while :; do
+            missing=0
+            i=1
+            while [ "$i" -le "$COUNT" ]; do
+              [ -s "$SPIN_ROOT/job-$i" ] || missing=1
+              i=$((i + 1))
+            done
+            [ "$missing" = 0 ] && break
+            [ "$SECONDS" -ge "$deadline" ] && break
+            collect "status=in_progress"
+            alldone=1
+            i=1
+            while [ "$i" -le "$COUNT" ]; do
+              [ -e "$HOME/eph-r${i}/.done" ] || alldone=0
+              i=$((i + 1))
+            done
+            if [ "$alldone" = 1 ]; then
+              # Short jobs can finish between polls; look through the runs they left behind.
+              collect "status=completed"
+              break
             fi
-            sleep 2
+            sleep 1
           done
           i=1
           while [ "$i" -le "$COUNT" ]; do
@@ -182,10 +248,13 @@ jobs:
       - name: wait for those jobs concurrently
         run: |
           set -euo pipefail
+          . "$SPIN_ROOT/lib.sh"
+          rm -rf "$SPIN_ROOT/mux.lock"
+          mux_set ""
           tpids=""
           i=1
           while [ "$i" -le "$COUNT" ]; do
-            tail -n +1 -F "$HOME/eph-r${i}/_log/transcript.log" 2>/dev/null | awk -v tag="[r${i}] " '{ print tag $0; fflush() }' &
+            tail -n +1 -F "$HOME/eph-r${i}/_log/transcript.log" 2>/dev/null | while IFS= read -r line; do mux_line "$i" "$line"; done &
             tpids="$tpids $!"
             i=$((i + 1))
           done
@@ -213,4 +282,5 @@ jobs:
           for p in $wpids; do wait "$p" || true; done
           sleep 2
           for p in $tpids; do kill "$p" 2>/dev/null || true; done
+          mux_close_all
           echo "all ${COUNT} runners finished"
