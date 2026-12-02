@@ -39,9 +39,9 @@ jobs:
                 --ephemeral --unattended --replace \
                 --name "ephemeral-${GITHUB_RUN_ID}-${i}" \
                 --labels ephemeral,ubuntu-26.04
-              exec ./run.sh
+              ./run.sh 2>&1 | sed -u "s/^/[r${i}] /"
             ) &
-            echo "runner $i registered as ephemeral-${GITHUB_RUN_ID}-${i}"
+            echo "[r${i}] registered as ephemeral-${GITHUB_RUN_ID}-${i}"
           done
           echo "waiting for ${COUNT} runners to take one job each"
           wait
