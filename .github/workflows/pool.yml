@@ -177,7 +177,9 @@ jobs:
                   esac
                 done < "$dir/env.txt"
                 rm -f "$dir/env.txt"
-                if [ -n "$repo" ] && [ -n "$run" ]; then
+                # The runner can hand the worker the slot's inherited environment; a row naming this
+                # very pool run is that leak, not a job this slot executed.
+                if [ -n "$repo" ] && [ -n "$run" ] && [ "$run" != "$GITHUB_RUN_ID" ]; then
                   printf '%s\t%s\t%s\t%s\t%s\n' "$repo" "$run" "$wf" "$job" "$ref" > "$dir/job-meta"
                 fi
               fi
