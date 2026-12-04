@@ -216,9 +216,9 @@ jobs:
             fi
             i=$((i + 1))
           done
-          grace=$((SECONDS + 1500))
+          grace=$((SECONDS + (355 - MAX_MINUTES) * 60))
           while pgrep -f "[e]ph-r[0-9]+/_work/" >/dev/null; do
-            if [ "$SECONDS" -ge "$grace" ]; then echo "[pool] gave up waiting for running jobs after 25m"; break; fi
+            if [ "$SECONDS" -ge "$grace" ]; then echo "[pool] gave up waiting for running jobs at the job timeout"; break; fi
             sleep 10
           done
           echo "[pool] stopped"
