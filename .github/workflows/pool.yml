@@ -161,7 +161,33 @@ jobs:
             ( cd "$dir" && HOME="$dir/home" ./run.sh > _log/runner.log 2>&1 ) &
             runner=$!
             echo "$runner" > "$POOL_ROOT/runner-${i}.pid"
+            # The job's own environment names the run it belongs to; the env is only readable from a
+            # live worker process, so snapshot it once the worker appears and keep it for the summary.
+            rm -f "$dir/job-meta"
+            while kill -0 "$runner" 2>/dev/null; do
+              if [ ! -s "$dir/job-meta" ]; then
+                pid=$(pgrep -f "[e]ph-r${i}/_work/" 2>/dev/null | head -1)
+                if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then
+                  tr '\0' '\n' < "/proc/$pid/environ" > "$dir/env.txt"
+                  repo=$(sed -n 's/^GITHUB_REPOSITORY=//p' "$dir/env.txt" | head -1)
+                  run=$(sed -n 's/^GITHUB_RUN_ID=//p' "$dir/env.txt" | head -1)
+                  wf=$(sed -n 's/^GITHUB_WORKFLOW=//p' "$dir/env.txt" | head -1)
+                  job=$(sed -n 's/^GITHUB_JOB=//p' "$dir/env.txt" | head -1)
+                  ref=$(sed -n 's/^GITHUB_HEAD_REF=//p' "$dir/env.txt" | head -1)
+                  [ -n "$ref" ] || ref=$(sed -n 's/^GITHUB_REF_NAME=//p' "$dir/env.txt" | head -1)
+                  rm -f "$dir/env.txt"
+                  if [ -n "$repo" ] && [ -n "$run" ]; then
+                    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$repo" "$run" "$wf" "$job" "$ref" > "$dir/job-meta"
+                  fi
+                fi
+              fi
+              sleep 2
+            done
             wait "$runner" || true
+            if [ -s "$dir/job-meta" ]; then
+              IFS=$'\t' read -r start repo run wf job ref < "$dir/job-meta"
+              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$start" "$(date +%s)" "$repo" "$run" "$wf" "$job" "$ref" >> "$POOL_ROOT/jobs.tsv"
+            fi
             echo "[slot ${i}] runner exited"
           done
           SLOT
@@ -240,3 +266,39 @@ jobs:
             --jq '.runners[] | select(.name | startswith("pool-'"${GITHUB_RUN_ID}"'-")) | .id' 2>/dev/null \
             | while read -r id; do [ -n "$id" ] && gh api -X DELETE "/orgs/promplate/actions/runners/${id}" >/dev/null 2>&1 || true; done || true
           echo "[pool] cleanup done"
+
+      - name: write the run summary
+        if: always()
+        run: |
+          set -uo pipefail
+          [ -n "${POOL_ROOT:-}" ] && [ -d "$POOL_ROOT" ] || exit 0
+          total=0
+          seconds=0
+          rm -f "$POOL_ROOT/rows.md"
+          if [ -s "$POOL_ROOT/jobs.tsv" ]; then
+            while IFS=$'\t' read -r slot start end repo run wf job ref; do
+              [ -n "$run" ] || continue
+              dur=$((end - start))
+              [ "$dur" -lt 0 ] && dur=0
+              total=$((total + 1))
+              seconds=$((seconds + dur))
+              if [ "$dur" -ge 60 ]; then pretty="$((dur / 60))m$((dur % 60))s"; else pretty="${dur}s"; fi
+              echo "| ${slot} | ${wf} / ${job} | ${ref} | [${run}](https://github.com/${repo}/actions/runs/${run}) | ${pretty} |" >> "$POOL_ROOT/rows.md"
+            done < "$POOL_ROOT/jobs.tsv"
+          fi
+          {
+            echo "### pool summary"
+            echo
+            echo "- slots: ${COUNT}"
+            echo "- jobs: ${total}, runner time: $((seconds / 60))m $((seconds % 60))s"
+            if [ -s "$POOL_ROOT/rows.md" ]; then
+              echo
+              echo "| slot | workflow / job | ref | run | duration |"
+              echo "| --- | --- | --- | --- | --- |"
+              tail -200 "$POOL_ROOT/rows.md"
+              if [ "$total" -gt 200 ]; then
+                echo
+                echo "_showing the last 200 of ${total} jobs_"
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
