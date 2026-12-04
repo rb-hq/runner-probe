@@ -222,20 +222,69 @@ jobs:
           slot_alive() {
             kill -0 "$(cat "$POOL_ROOT/slot-$1.pid" 2>/dev/null)" 2>/dev/null
           }
+          # The probe VM is the only place these numbers exist: job logs live in the target runs and
+          # nothing streams them here, so a periodic status line is the only live view of the pool.
+          load1() {
+            if [ -r /proc/loadavg ]; then cut -d' ' -f1 /proc/loadavg; else sysctl -n vm.loadavg | awk '{print $2}'; fi
+          }
+          memstat() {
+            if [ -r /proc/meminfo ]; then
+              awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}/SwapTotal/{st=$2}/SwapFree/{sf=$2}END{printf "%d/%dM %d/%dM", (t-a)/1024, t/1024, (st-sf)/1024, st/1024}' /proc/meminfo
+            else
+              total=$(( $(sysctl -n hw.memsize) / 1048576 ))
+              page=$(vm_stat | awk '/page size of/{print $8}')
+              free=$(vm_stat | awk '/Pages free/{gsub(/\./,"",$3); print $3}')
+              awk -v t="$total" -v f="$free" -v p="$page" 'BEGIN{printf "%d/%dM -/-M", t - f*p/1048576, t}'
+            fi
+          }
+          # The runner names its job in the diag log, which is the only job-level view that needs no
+          # API and works on macOS too.
+          slot_job() {
+            f=$(ls -t "$HOME/eph-r$1"/_diag/Worker_*.log 2>/dev/null | head -1)
+            [ -n "$f" ] || return 0
+            grep -ho '"jobDisplayName": "[^"]*"' "$f" 2>/dev/null | tail -1 | cut -d'"' -f4
+          }
           # No queue API here: this is a semaphore, so an all-idle pool for idle-minutes means there
           # is nothing left to hand out. That also keeps the pool alive through REST quota exhaustion.
           idle=0
+          tick=0
+          last_keys=""
+          palette=(31 32 33 34 35 36 91 92 93 94 95 96)
           deadline=$((SECONDS + MAX_MINUTES * 60))
           while :; do
             busy=0
             alive=0
+            jobs=""
+            keys=""
             i=1
             while [ "$i" -le "$COUNT" ]; do
-              if slot_busy "$i"; then busy=$((busy + 1)); fi
+              if slot_busy "$i"; then
+                busy=$((busy + 1))
+                name=$(slot_job "$i")
+                [ -n "$name" ] || name="job"
+                sf="$POOL_ROOT/slot-$i.start"
+                [ -e "$sf" ] || date +%s > "$sf"
+                secs=$(( $(date +%s) - $(cat "$sf") ))
+                if [ "$secs" -ge 60 ]; then pretty="$((secs / 60))m"; else pretty="${secs}s"; fi
+                c=${palette[$(((i - 1) % 12))]}
+                jobs="$jobs \033[${c}mr$i\033[0m:${name} ${pretty}"
+                keys="$keys r$i:${name}"
+              else
+                rm -f "$POOL_ROOT/slot-$i.start"
+              fi
               if slot_alive "$i"; then alive=$((alive + 1)); fi
               i=$((i + 1))
             done
-            echo "[pool] busy slots: ${busy}/${COUNT}, alive slots: ${alive}/${COUNT}"
+            tick=$((tick + 1))
+            # A new job (or a finished one) prints at once; otherwise one heartbeat a minute.
+            if [ "$keys" != "$last_keys" ] || [ $((tick % 2)) -eq 0 ]; then
+              mem=$(memstat)
+              mem_used=${mem%% *}
+              swap_used=${mem#* }
+              printf '[pool] %s busy=%s/%s alive=%s/%s load=%s mem=%s swap=%s |%b\n' \
+                "$(date +%H:%M:%S)" "$busy" "$COUNT" "$alive" "$COUNT" "$(load1)" "$mem_used" "$swap_used" "$jobs"
+              last_keys="$keys"
+            fi
             if [ "$busy" -eq 0 ]; then idle=$((idle + 1)); else idle=0; fi
             if [ "$idle" -ge $((IDLE_MINUTES * 2)) ]; then echo "[pool] idle for ${IDLE_MINUTES}m, stopping"; break; fi
             if [ "$SECONDS" -ge "$deadline" ]; then echo "[pool] hit the ${MAX_MINUTES}m cap, stopping"; break; fi
