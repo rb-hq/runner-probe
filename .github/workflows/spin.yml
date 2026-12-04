@@ -16,6 +16,7 @@ on:
         options:
           - ubuntu-26.04
           - ubuntu-26.04-arm
+          - macos-26
           - macos-26-intel
           - xcode-27
       repo:

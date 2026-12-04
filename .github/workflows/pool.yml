@@ -21,6 +21,7 @@ on:
         options:
           - ubuntu-26.04
           - ubuntu-26.04-arm
+          - macos-26
           - macos-26-intel
           - xcode-27
       repo:
@@ -169,8 +170,14 @@ jobs:
             while kill -0 "$runner" 2>/dev/null; do
               if [ ! -s "$dir/job-meta" ]; then
                 pid=$(pgrep -f "[e]ph-r${i}/_work/" 2>/dev/null | head -1)
-                if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then
-                  tr '\0' '\n' < "/proc/$pid/environ" > "$dir/env.txt"
+                if [ -n "$pid" ]; then
+                  if [ -r "/proc/$pid/environ" ]; then
+                    tr '\0' '\n' < "/proc/$pid/environ" > "$dir/env.txt"
+                  else
+                    # macOS has no /proc; ps prints the environment after the command line. Values
+                    # containing spaces (workflow names) get split there, which only garbles that cell.
+                    ps eww -p "$pid" -o command= 2>/dev/null | tr ' ' '\n' > "$dir/env.txt"
+                  fi
                   repo=$(sed -n 's/^GITHUB_REPOSITORY=//p' "$dir/env.txt" | head -1)
                   run=$(sed -n 's/^GITHUB_RUN_ID=//p' "$dir/env.txt" | head -1)
                   wf=$(sed -n 's/^GITHUB_WORKFLOW=//p' "$dir/env.txt" | head -1)
