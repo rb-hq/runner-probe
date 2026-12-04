@@ -2,7 +2,8 @@ name: pool
 
 # Semaphore mode: keep `count` runner slots alive on this VM. Every ephemeral runner takes one job and
 # exits, so each slot immediately registers a fresh one and pulls the next job. Concurrency stays flat
-# instead of decaying like a batch spin; the workflow only returns once the queue is empty (or capped).
+# instead of decaying like a batch spin; the workflow returns once every slot has sat idle for
+# `idle-minutes` (or hits the cap), so an empty queue does not keep paying for a VM.
 
 on:
   workflow_dispatch:
@@ -23,14 +24,9 @@ on:
           - macos-26-intel
           - xcode-27
       repo:
-        description: repository whose queue this pool drains
-        required: true
-        default: promplate/platform
-        type: string
-      workflow:
-        description: queued workflow name to wait for, empty counts every queued run
+        description: unused, kept only so older dispatches keep working
         required: false
-        default: Agentic Automation
+        default: promplate/platform
         type: string
       idle-minutes:
         description: stop after this many minutes with an empty queue (1-60)
@@ -48,16 +44,10 @@ jobs:
     # The drain grace after max-minutes needs headroom inside the job timeout.
     timeout-minutes: 355
     runs-on: ${{ inputs.runs-on }}
-    permissions:
-      actions: read
-      contents: read
     env:
       ADMIN_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
       GH_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
-      COUNT_TOKEN: ${{ github.token }}
       COUNT: ${{ inputs.count }}
-      REPO: ${{ inputs.repo }}
-      WORKFLOW: ${{ inputs.workflow }}
       IDLE_MINUTES: ${{ inputs.idle-minutes }}
       MAX_MINUTES: ${{ inputs.max-minutes }}
     steps:
@@ -180,23 +170,10 @@ jobs:
           done
           echo "started ${COUNT} runner slots"
 
-      - name: keep the pool full until the queue is empty
+      - name: keep the pool full until it sits idle
         run: |
           set -euo pipefail
           . "$POOL_ROOT/lib.sh"
-          # The count rides on this workflow's own token: the admin token is shared with the probe
-          # account's other automation and can be exhausted by unrelated traffic.
-          export GH_TOKEN="$COUNT_TOKEN"
-          queued_runs() {
-            local total=0 n
-            for page in 1 2; do
-              n=$(gh api "repos/${REPO}/actions/runs?status=queued&per_page=100&page=${page}" \
-                --jq '[.workflow_runs[] | select(.name=="'"${WORKFLOW}"'")] | length' 2>/dev/null || true)
-              case "$n" in ''|*[!0-9]*) return 1 ;; esac
-              total=$((total + n))
-            done
-            echo "$total"
-          }
           # The bracket keeps pgrep's own command line from matching the pattern it searches for.
           slot_busy() {
             pgrep -f "[e]ph-r$1/_work/" >/dev/null
@@ -204,16 +181,11 @@ jobs:
           slot_alive() {
             kill -0 "$(cat "$POOL_ROOT/slot-$1.pid" 2>/dev/null)" 2>/dev/null
           }
-          quiet=0
-          stall=0
-          last_total=""
+          # No queue API here: this is a semaphore, so an all-idle pool for idle-minutes means there
+          # is nothing left to hand out. That also keeps the pool alive through REST quota exhaustion.
+          idle=0
           deadline=$((SECONDS + MAX_MINUTES * 60))
           while :; do
-            if ! total=$(queued_runs); then
-              echo "[pool] queue count unavailable; keeping the pool alive"
-              sleep 30
-              continue
-            fi
             busy=0
             alive=0
             i=1
@@ -222,18 +194,9 @@ jobs:
               if slot_alive "$i"; then alive=$((alive + 1)); fi
               i=$((i + 1))
             done
-            echo "[pool] queued runs: ${total}, busy slots: ${busy}/${COUNT}, alive slots: ${alive}/${COUNT}"
-            if [ "$total" -eq 0 ]; then quiet=$((quiet + 1)); else quiet=0; fi
-            if [ "$total" = "$last_total" ] && [ "$busy" -eq 0 ]; then
-              stall=$((stall + 1))
-              if [ $((stall % 30)) -eq 0 ]; then
-                echo "[pool] warning: no queue progress for $((stall / 2)) minutes and no job running"
-              fi
-            else
-              stall=0
-            fi
-            last_total="$total"
-            if [ "$quiet" -ge $((IDLE_MINUTES * 2)) ]; then echo "[pool] queue empty for ${IDLE_MINUTES}m, stopping"; break; fi
+            echo "[pool] busy slots: ${busy}/${COUNT}, alive slots: ${alive}/${COUNT}"
+            if [ "$busy" -eq 0 ]; then idle=$((idle + 1)); else idle=0; fi
+            if [ "$idle" -ge $((IDLE_MINUTES * 2)) ]; then echo "[pool] idle for ${IDLE_MINUTES}m, stopping"; break; fi
             if [ "$SECONDS" -ge "$deadline" ]; then echo "[pool] hit the ${MAX_MINUTES}m cap, stopping"; break; fi
             if [ "$alive" -eq 0 ]; then echo "[pool] every slot died" >&2; exit 1; fi
             sleep 30
