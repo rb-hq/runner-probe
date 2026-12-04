@@ -24,11 +24,6 @@ on:
           - macos-26
           - macos-26-intel
           - xcode-27
-      repo:
-        description: unused, kept only so older dispatches keep working
-        required: false
-        default: promplate/platform
-        type: string
       idle-minutes:
         description: stop after this many minutes with an empty queue (1-60)
         required: true
@@ -42,7 +37,7 @@ on:
 
 jobs:
   pool:
-    # The drain grace after max-minutes needs headroom inside the job timeout.
+    # Must stay equal to JOB_TIMEOUT_MINUTES below; the drain grace is the difference between them.
     timeout-minutes: 355
     runs-on: ${{ inputs.runs-on }}
     env:
@@ -51,25 +46,33 @@ jobs:
       COUNT: ${{ inputs.count }}
       IDLE_MINUTES: ${{ inputs.idle-minutes }}
       MAX_MINUTES: ${{ inputs.max-minutes }}
+      JOB_TIMEOUT_MINUTES: "355"
+      ORG: promplate
     steps:
       - name: start the pool
         run: |
           set -euo pipefail
-          case "$COUNT" in ''|*[!0-9]*) echo "count must be an integer 1-20" >&2; exit 1;; esac
-          if [ "$COUNT" -lt 1 ] || [ "$COUNT" -gt 20 ]; then echo "count must be an integer 1-20" >&2; exit 1; fi
-          case "$IDLE_MINUTES" in ''|*[!0-9]*) echo "idle-minutes must be an integer 1-60" >&2; exit 1;; esac
-          if [ "$IDLE_MINUTES" -lt 1 ] || [ "$IDLE_MINUTES" -gt 60 ]; then echo "idle-minutes must be an integer 1-60" >&2; exit 1; fi
-          case "$MAX_MINUTES" in ''|*[!0-9]*) echo "max-minutes must be an integer 10-300" >&2; exit 1;; esac
-          if [ "$MAX_MINUTES" -lt 10 ] || [ "$MAX_MINUTES" -gt 300 ]; then echo "max-minutes must be an integer 10-300" >&2; exit 1; fi
+          # name value min max
+          need() {
+            case "$2" in
+              ''|*[!0-9]*) ;;
+              *) if [ "$2" -ge "$3" ] && [ "$2" -le "$4" ]; then return 0; fi ;;
+            esac
+            echo "$1 must be an integer $3-$4" >&2
+            exit 1
+          }
+          need count "$COUNT" 1 20
+          need idle-minutes "$IDLE_MINUTES" 1 60
+          need max-minutes "$MAX_MINUTES" 10 300
           # Jobs must not inherit these: GH_TOKEN in the environment overrides the App token the review
           # action writes into GH_CONFIG_DIR, and the runners' jobs would then fail with HTTP 403.
           admin="$ADMIN_TOKEN"
           unset ADMIN_TOKEN GH_TOKEN
           case "$(uname -s)/$(uname -m)" in
-            Linux/x86_64) pkg=linux-x64 ;;
-            Linux/aarch64|Linux/arm64) pkg=linux-arm64 ;;
-            Darwin/x86_64) pkg=osx-x64 ;;
-            Darwin/arm64) pkg=osx-arm64 ;;
+            Linux/x86_64) pkg=linux-x64; uv_triple=x86_64-unknown-linux-gnu ;;
+            Linux/aarch64|Linux/arm64) pkg=linux-arm64; uv_triple=aarch64-unknown-linux-gnu ;;
+            Darwin/x86_64) pkg=osx-x64; uv_triple=x86_64-apple-darwin ;;
+            Darwin/arm64) pkg=osx-arm64; uv_triple=aarch64-apple-darwin ;;
             *) echo "unsupported platform $(uname -s)/$(uname -m)" >&2; exit 1 ;;
           esac
           POOL_ROOT="$RUNNER_TEMP/pool"
@@ -77,43 +80,20 @@ jobs:
           echo "POOL_ROOT=$POOL_ROOT" >> "$GITHUB_ENV"
           mkdir -p "$POOL_ROOT"
           touch "$POOL_ROOT/keep-alive"
-          date -u +%Y-%m-%dT%H:%M:%SZ > "$POOL_ROOT/started_at"
           # The slot loops re-register forever, so the admin token is handed over in a private file
           # instead of a command line, and the workers run without it in their environment.
           ( umask 077; printf '%s' "$admin" > "$POOL_ROOT/admin-token" )
-          # Best-effort redaction: this log is public, so scrub common secret shapes before forwarding.
-          cat > "$POOL_ROOT/lib.sh" <<'LIB'
-          redact() {
-            perl -pe 'BEGIN{$|=1}
-              s/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED-GH-TOKEN]/g;
-              s/github_pat_[A-Za-z0-9_]{20,}/[REDACTED-GH-TOKEN]/g;
-              s/\b(sk-[A-Za-z0-9_-]{16,})/[REDACTED-KEY]/g;
-              s/\bAKIA[0-9A-Z]{16}\b/[REDACTED-KEY]/g;
-              s/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/[REDACTED-JWT]/g;
-              s/(Bearer\s+)[A-Za-z0-9._~+\/=-]{12,}/$1[REDACTED]/gi;
-              s/(-----BEGIN [A-Z ]*PRIVATE KEY-----).*/$1 [REDACTED]/g;
-              s/^[A-Za-z0-9+\/]{60,}={0,2}$/[REDACTED-BASE64]/;
-              s/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/[REDACTED-EMAIL]/g;
-            '
-          }
-          # One flat stream: each line is tagged with its slot and printed as it came. GitHub's own
-          # ::group:: markers are not re-emitted here, because several runners' markers would
-          # interleave into invalid nesting; prefixed with the tag, they display as literal text.
-          mux_line() {
-            palette=(31 32 33 34 35 36 91 92 93 94 95 96)
-            c=${palette[$((($1 - 1) % 12))]}
-            printf '\033[%sm[r%s]\033[0m %s\n' "$c" "$1" "$2"
-          }
-          LIB
+          # The runner names its job in the diag log; both the slot loop and the status line read it
+          # through this one script so the two never disagree about the format.
+          cat > "$POOL_ROOT/job-name.sh" <<'JOBNAME'
+          #!/bin/bash
+          f=$(ls -t "$1"/_diag/Worker_*.log 2>/dev/null | head -1)
+          [ -n "$f" ] || exit 0
+          grep -ho '"jobDisplayName": "[^"]*"' "$f" 2>/dev/null | tail -1 | cut -d'"' -f4
+          JOBNAME
           # The review action installs uv itself when missing, but its installer has no download
           # timeout and has hung here, so fetch the pinned release tarball before any job starts.
           if ! command -v uvx >/dev/null 2>&1; then
-            case "$pkg" in
-              linux-x64) uv_triple=x86_64-unknown-linux-gnu ;;
-              linux-arm64) uv_triple=aarch64-unknown-linux-gnu ;;
-              osx-x64) uv_triple=x86_64-apple-darwin ;;
-              osx-arm64) uv_triple=aarch64-apple-darwin ;;
-            esac
             echo "installing uv ${uv_triple}"
             if curl -fsSL --connect-timeout 10 --max-time 120 -o "$POOL_ROOT/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-${uv_triple}.tar.gz"; then
               sudo mkdir -p /usr/local/bin
@@ -123,9 +103,8 @@ jobs:
               echo "uv download failed; jobs that need uvx may fail"
             fi
           fi
-          ver=2.338.2
           echo "downloading actions runner ${pkg}"
-          curl -fsSL --connect-timeout 10 --max-time 180 -o "$POOL_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
+          curl -fsSL --connect-timeout 10 --max-time 180 -o "$POOL_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-${pkg}-2.338.2.tar.gz"
           # System packages install once; racing a copy per slot only fights over the dpkg lock.
           mkdir -p "$POOL_ROOT/base"
           tar xzf "$POOL_ROOT/runner.tar.gz" -C "$POOL_ROOT/base"
@@ -135,71 +114,85 @@ jobs:
           #!/bin/bash
           set -uo pipefail
           i="$1"
-          source "$POOL_ROOT/lib.sh"
-          admin=$(cat "$POOL_ROOT/admin-token")
+          admin=$(<"$POOL_ROOT/admin-token")
+          warn() {
+            echo "[slot ${i}] $1" >&2
+            echo "::warning::slot ${i}: $1"
+            echo "slot ${i}: $1" >> "$POOL_ROOT/warnings.log"
+            sleep 15
+          }
           while [ -e "$POOL_ROOT/keep-alive" ]; do
             dir="$HOME/eph-r${i}"
-            rm -rf "$dir"
-            mkdir -p "$dir/_log"
-            tar xzf "$POOL_ROOT/runner.tar.gz" -C "$dir"
-            tok=$(curl -fsS -X POST -H "authorization: Bearer ${admin}" -H "accept: application/vnd.github+json" \
-              "https://api.github.com/orgs/promplate/actions/runners/registration-token" | jq -r .token)
-            if [ -z "$tok" ]; then
-              echo "[slot ${i}] could not get a registration token; retrying in 15s" >&2
-              echo "slot ${i}: could not get a registration token" >> "$POOL_ROOT/warnings.log"
-              sleep 15
-              continue
+            # Extract the pinned runner tree once per slot, then only clear per-job state: re-doing
+            # the ~1GB extraction for every job would cost more than the jobs themselves.
+            if [ ! -x "$dir/run.sh" ]; then
+              rm -rf "$dir"
+              mkdir -p "$dir/_log" "$dir/home"
+              tar xzf "$POOL_ROOT/runner.tar.gz" -C "$dir"
             fi
-            if ! ( cd "$dir" && ./config.sh --url https://github.com/promplate --token "$tok" \
+            rm -rf "$dir/_work" "$dir/_diag" "$dir/.runner" "$dir/.credentials" "$dir/.credentials_rsaparams" "$dir/.env" "$dir/.path"
+            tok=$(curl -fsS -X POST -H "authorization: Bearer ${admin}" -H "accept: application/vnd.github+json" \
+              "https://api.github.com/orgs/${ORG}/actions/runners/registration-token" | jq -r .token)
+            [ -n "$tok" ] || { warn "could not get a registration token; retrying"; continue; }
+            if ! ( cd "$dir" && ./config.sh --url "https://github.com/${ORG}" --token "$tok" \
                 --ephemeral --unattended --replace --name "pool-${GITHUB_RUN_ID}-${i}" --labels ephemeral >/dev/null ); then
-              echo "[slot ${i}] runner configuration failed; retrying in 15s" >&2
-              echo "slot ${i}: runner configuration failed" >> "$POOL_ROOT/warnings.log"
-              sleep 15
+              warn "runner configuration failed; retrying"
               continue
             fi
             echo "[slot ${i}] registered pool-${GITHUB_RUN_ID}-${i}"
             # One VM hosts every slot, so a shared HOME lets two jobs write and exec the same file
-            # at once (setup-bun does exactly that and fails with ETXTBSY); give each slot its own.
+            # at once (setup-bun does exactly that and fails with ETXTBSY); give each slot its own,
+            # and keep it across jobs so tool caches stay warm.
             mkdir -p "$dir/home"
             ( cd "$dir" && HOME="$dir/home" ./run.sh > _log/runner.log 2>&1 ) &
             runner=$!
             echo "$runner" > "$POOL_ROOT/runner-${i}.pid"
             # The job's own environment names the run it belongs to; the env is only readable from a
             # live worker process, so snapshot it once the worker appears and keep it for the summary.
-            rm -f "$dir/job-meta"
             job_start=""
             while kill -0 "$runner" 2>/dev/null; do
-              if [ ! -s "$dir/job-meta" ]; then
-                pid=$(pgrep -f "[e]ph-r${i}/_work/" 2>/dev/null | head -1)
-                if [ -n "$pid" ]; then
-                  [ -n "$job_start" ] || job_start=$(date +%s)
-                  if [ -r "/proc/$pid/environ" ]; then
-                    tr '\0' '\n' < "/proc/$pid/environ" > "$dir/env.txt"
-                    repo=$(sed -n 's/^GITHUB_REPOSITORY=//p' "$dir/env.txt" | head -1)
-                    run=$(sed -n 's/^GITHUB_RUN_ID=//p' "$dir/env.txt" | head -1)
-                    wf=$(sed -n 's/^GITHUB_WORKFLOW=//p' "$dir/env.txt" | head -1)
-                    job=$(sed -n 's/^GITHUB_JOB=//p' "$dir/env.txt" | head -1)
-                    ref=$(sed -n 's/^GITHUB_HEAD_REF=//p' "$dir/env.txt" | head -1)
-                    [ -n "$ref" ] || ref=$(sed -n 's/^GITHUB_REF_NAME=//p' "$dir/env.txt" | head -1)
-                    rm -f "$dir/env.txt"
-                    if [ -n "$repo" ] && [ -n "$run" ]; then
-                      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$repo" "$run" "$wf" "$job" "$ref" > "$dir/job-meta"
-                    fi
-                  fi
+              if [ -z "$job_start" ]; then
+                if [ -d /proc ]; then
+                  pid=$(pgrep -f "[e]ph-r${i}/_work/" 2>/dev/null | head -1)
+                  if [ -n "$pid" ]; then job_start=$(date +%s); fi
+                else
+                  # macOS has no /proc and ps hides other processes' environments; the worker log's
+                  # mtime marks the job start and the runner's own log names the job.
+                  f=$(ls -t "$dir"/_diag/Worker_*.log 2>/dev/null | head -1)
+                  if [ -n "$f" ]; then job_start=$(date -r "$f" +%s); fi
+                fi
+                [ -n "$job_start" ] && echo "$job_start" > "$POOL_ROOT/slot-${i}.start"
+              fi
+              if [ -d /proc ] && [ ! -s "$dir/job-meta" ] && [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then
+                tr '\0' '\n' < "/proc/$pid/environ" > "$dir/env.txt"
+                repo="" run="" wf="" job="" ref=""
+                while IFS='=' read -r k v; do
+                  case "$k" in
+                    GITHUB_REPOSITORY) repo=$v ;;
+                    GITHUB_RUN_ID) run=$v ;;
+                    GITHUB_WORKFLOW) wf=$v ;;
+                    GITHUB_JOB) job=$v ;;
+                    GITHUB_HEAD_REF) ref=$v ;;
+                    GITHUB_REF_NAME) [ -n "$ref" ] || ref=$v ;;
+                  esac
+                done < "$dir/env.txt"
+                rm -f "$dir/env.txt"
+                if [ -n "$repo" ] && [ -n "$run" ]; then
+                  printf '%s\t%s\t%s\t%s\t%s\n' "$repo" "$run" "$wf" "$job" "$ref" > "$dir/job-meta"
                 fi
               fi
-              sleep 2
+              sleep 3
             done
             wait "$runner" || true
+            end=$(date +%s)
             if [ -s "$dir/job-meta" ]; then
-              IFS=$'\t' read -r start repo run wf job ref < "$dir/job-meta"
-              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$start" "$(date +%s)" "$repo" "$run" "$wf" "$job" "$ref" >> "$POOL_ROOT/jobs.tsv"
+              IFS=$'\t' read -r repo run wf job ref < "$dir/job-meta"
+              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$job_start" "$end" "$repo" "$run" "$wf" "$job" "$ref" >> "$POOL_ROOT/jobs.tsv"
             elif [ -n "$job_start" ]; then
-              # macOS has no /proc and ps hides other processes' environments, so only the runner's
-              # own log can still name the job; the table then has no run link for that row.
-              job=$(grep -ho '"jobDisplayName": "[^"]*"' "$dir"/_diag/Worker_*.log 2>/dev/null | tail -1 | cut -d'"' -f4)
-              [ -n "$job" ] && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$job_start" "$(date +%s)" "" "" "" "$job" "" >> "$POOL_ROOT/jobs.tsv"
+              job=$(bash "$POOL_ROOT/job-name.sh" "$dir")
+              [ -n "$job" ] && printf '%s\t%s\t%s\t\t\t\t%s\t\n' "$i" "$job_start" "$end" "$job" >> "$POOL_ROOT/jobs.tsv"
             fi
+            rm -f "$dir/job-meta" "$POOL_ROOT/slot-${i}.start"
             echo "[slot ${i}] runner exited"
           done
           SLOT
@@ -214,13 +207,12 @@ jobs:
       - name: keep the pool full until it sits idle
         run: |
           set -euo pipefail
-          . "$POOL_ROOT/lib.sh"
           # The bracket keeps pgrep's own command line from matching the pattern it searches for.
           slot_busy() {
             pgrep -f "[e]ph-r$1/_work/" >/dev/null
           }
           slot_alive() {
-            kill -0 "$(cat "$POOL_ROOT/slot-$1.pid" 2>/dev/null)" 2>/dev/null
+            [ -e "$POOL_ROOT/slot-$1.pid" ] && kill -0 "$(<"$POOL_ROOT/slot-$1.pid")" 2>/dev/null
           }
           # The probe VM is the only place these numbers exist: job logs live in the target runs and
           # nothing streams them here, so a periodic status line is the only live view of the pool.
@@ -232,26 +224,27 @@ jobs:
               awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}/SwapTotal/{st=$2}/SwapFree/{sf=$2}END{printf "%d/%dM %d/%dM", (t-a)/1024, t/1024, (st-sf)/1024, st/1024}' /proc/meminfo
             else
               total=$(( $(sysctl -n hw.memsize) / 1048576 ))
-              page=$(vm_stat | awk '/page size of/{print $8}')
-              free=$(vm_stat | awk '/Pages free/{gsub(/\./,"",$3); print $3}')
-              awk -v t="$total" -v f="$free" -v p="$page" 'BEGIN{printf "%d/%dM -/-M", t - f*p/1048576, t}'
+              vm_stat | awk -v t="$total" \
+                '/page size of/{gsub(/[^0-9]/, "", $0); page=$0} /Pages free/{gsub(/[^0-9]/, "", $0); free=$0} END{printf "%d/%dM -/-M", t - free*page/1048576, t}'
             fi
           }
-          # The runner names its job in the diag log, which is the only job-level view that needs no
-          # API and works on macOS too.
+          # One status line per interval: new/removed jobs print at once, otherwise a heartbeat a
+          # minute. Job names come from the diag log and are cached per job.
           slot_job() {
-            f=$(ls -t "$HOME/eph-r$1"/_diag/Worker_*.log 2>/dev/null | head -1)
-            [ -n "$f" ] || return 0
-            grep -ho '"jobDisplayName": "[^"]*"' "$f" 2>/dev/null | tail -1 | cut -d'"' -f4
+            if [ -s "$POOL_ROOT/slot-$1.name" ]; then cat "$POOL_ROOT/slot-$1.name"; return; fi
+            name=$(bash "$POOL_ROOT/job-name.sh" "$HOME/eph-r$1")
+            [ -n "$name" ] && printf '%s' "$name" > "$POOL_ROOT/slot-$1.name"
+            echo "$name"
           }
           # No queue API here: this is a semaphore, so an all-idle pool for idle-minutes means there
           # is nothing left to hand out. That also keeps the pool alive through REST quota exhaustion.
-          idle=0
-          tick=0
+          idle_since=""
+          next_status=0
           last_keys=""
           palette=(31 32 33 34 35 36 91 92 93 94 95 96)
           deadline=$((SECONDS + MAX_MINUTES * 60))
           while :; do
+            now=$(date +%s)
             busy=0
             alive=0
             jobs=""
@@ -263,30 +256,31 @@ jobs:
                 name=$(slot_job "$i")
                 [ -n "$name" ] || name="job"
                 sf="$POOL_ROOT/slot-$i.start"
-                [ -e "$sf" ] || date +%s > "$sf"
-                secs=$(( $(date +%s) - $(cat "$sf") ))
+                secs=0
+                [ -e "$sf" ] && secs=$((now - $(<"$sf")))
                 if [ "$secs" -ge 60 ]; then pretty="$((secs / 60))m"; else pretty="${secs}s"; fi
                 c=${palette[$(((i - 1) % 12))]}
                 jobs="$jobs \033[${c}mr$i\033[0m:${name} ${pretty}"
                 keys="$keys r$i:${name}"
               else
-                rm -f "$POOL_ROOT/slot-$i.start"
+                [ -e "$POOL_ROOT/slot-$i.start" ] && rm -f "$POOL_ROOT/slot-$i.start" "$POOL_ROOT/slot-$i.name"
               fi
               if slot_alive "$i"; then alive=$((alive + 1)); fi
               i=$((i + 1))
             done
-            tick=$((tick + 1))
-            # A new job (or a finished one) prints at once; otherwise one heartbeat a minute.
-            if [ "$keys" != "$last_keys" ] || [ $((tick % 2)) -eq 0 ]; then
+            if [ "$keys" != "$last_keys" ] || [ "$now" -ge "$next_status" ]; then
               mem=$(memstat)
-              mem_used=${mem%% *}
-              swap_used=${mem#* }
               printf '[pool] %s busy=%s/%s alive=%s/%s load=%s mem=%s swap=%s |%b\n' \
-                "$(date +%H:%M:%S)" "$busy" "$COUNT" "$alive" "$COUNT" "$(load1)" "$mem_used" "$swap_used" "$jobs"
+                "$(date -d "@$now" +%H:%M:%S 2>/dev/null || date -r "$now" +%H:%M:%S)" \
+                "$busy" "$COUNT" "$alive" "$COUNT" "$(load1)" "${mem%% *}" "${mem#* }" "$jobs"
               last_keys="$keys"
+              next_status=$((now + 60))
             fi
-            if [ "$busy" -eq 0 ]; then idle=$((idle + 1)); else idle=0; fi
-            if [ "$idle" -ge $((IDLE_MINUTES * 2)) ]; then echo "[pool] idle for ${IDLE_MINUTES}m, stopping"; break; fi
+            if [ "$busy" -eq 0 ]; then [ -n "$idle_since" ] || idle_since=$now; else idle_since=""; fi
+            if [ -n "$idle_since" ] && [ $((now - idle_since)) -ge $((IDLE_MINUTES * 60)) ]; then
+              echo "[pool] idle for ${IDLE_MINUTES}m, stopping"
+              break
+            fi
             if [ "$SECONDS" -ge "$deadline" ]; then echo "[pool] hit the ${MAX_MINUTES}m cap, stopping"; break; fi
             if [ "$alive" -eq 0 ]; then
               echo "[pool] every slot died" >&2
@@ -296,18 +290,18 @@ jobs:
             sleep 30
           done
           # Stop spawning, then let busy slots finish their job before the VM is torn down. Idle
-          # runners would listen forever, so they are killed outright; their registrations are
-          # removed in the cleanup step.
+          # runners would listen forever, so they are killed outright; their registrations were
+          # removed by cleanup, and the handlers below unregister nothing themselves.
           rm -f "$POOL_ROOT/keep-alive"
           i=1
           while [ "$i" -le "$COUNT" ]; do
             if ! slot_busy "$i"; then
-              kill "$(cat "$POOL_ROOT/runner-$i.pid" 2>/dev/null)" 2>/dev/null || true
-              kill "$(cat "$POOL_ROOT/slot-$i.pid" 2>/dev/null)" 2>/dev/null || true
+              [ -e "$POOL_ROOT/runner-$i.pid" ] && kill "$(<"$POOL_ROOT/runner-$i.pid")" 2>/dev/null || true
+              [ -e "$POOL_ROOT/slot-$i.pid" ] && kill "$(<"$POOL_ROOT/slot-$i.pid")" 2>/dev/null || true
             fi
             i=$((i + 1))
           done
-          grace=$((SECONDS + (355 - MAX_MINUTES) * 60))
+          grace=$((SECONDS + (JOB_TIMEOUT_MINUTES - MAX_MINUTES) * 60))
           while pgrep -f "[e]ph-r[0-9]+/_work/" >/dev/null; do
             if [ "$SECONDS" -ge "$grace" ]; then
               echo "[pool] gave up waiting for running jobs at the job timeout"
@@ -326,14 +320,14 @@ jobs:
             rm -f "$POOL_ROOT/keep-alive"
             for f in "$POOL_ROOT"/slot-*.pid "$POOL_ROOT"/runner-*.pid; do
               [ -e "$f" ] || continue
-              kill "$(cat "$f" 2>/dev/null)" 2>/dev/null || true
+              kill "$(<"$f")" 2>/dev/null || true
             done
           fi
           # Ephemeral runners unregister themselves after a job, but killed ones stay behind as offline
           # entries; delete anything this run registered before the VM disappears.
-          gh api "/orgs/promplate/actions/runners?per_page=100" --paginate \
+          gh api "/orgs/${ORG}/actions/runners?per_page=100" --paginate \
             --jq '.runners[] | select(.name | startswith("pool-'"${GITHUB_RUN_ID}"'-")) | .id' 2>/dev/null \
-            | while read -r id; do [ -n "$id" ] && gh api -X DELETE "/orgs/promplate/actions/runners/${id}" >/dev/null 2>&1 || true; done || true
+            | while read -r id; do [ -n "$id" ] && gh api -X DELETE "/orgs/${ORG}/actions/runners/${id}" >/dev/null 2>&1 || true; done || true
           echo "[pool] cleanup done"
 
       - name: write the run summary
@@ -343,10 +337,10 @@ jobs:
           [ -n "${POOL_ROOT:-}" ] && [ -d "$POOL_ROOT" ] || exit 0
           total=0
           seconds=0
-          rm -f "$POOL_ROOT/rows.md"
+          rows=""
           if [ -s "$POOL_ROOT/jobs.tsv" ]; then
             while IFS=$'\t' read -r slot start end repo run wf job ref; do
-              [ -n "$run" ] || continue
+              [ -n "$run$job" ] || continue
               dur=$((end - start))
               [ "$dur" -lt 0 ] && dur=0
               total=$((total + 1))
@@ -354,7 +348,8 @@ jobs:
               if [ "$dur" -ge 60 ]; then pretty="$((dur / 60))m$((dur % 60))s"; else pretty="${dur}s"; fi
               if [ -n "$wf" ] && [ -n "$job" ]; then label="${wf} / ${job}"; else label="${job:-$wf}"; fi
               if [ -n "$run" ]; then runcell="[${run}](https://github.com/${repo}/actions/runs/${run})"; else runcell="-"; fi
-              echo "| ${slot} | ${label} | ${ref:--} | ${runcell} | ${pretty} |" >> "$POOL_ROOT/rows.md"
+              rows="${rows}
+          | ${slot} | ${label} | ${ref:--} | ${runcell} | ${pretty} |"
             done < "$POOL_ROOT/jobs.tsv"
           fi
           {
@@ -364,7 +359,7 @@ jobs:
               warnings=$(wc -l < "$POOL_ROOT/warnings.log" | tr -d ' ')
               echo "> [!CAUTION]"
               echo "> ${warnings} warning(s) during this pool run:"
-              sort "$POOL_ROOT/warnings.log" | uniq -c | sort -rn | head -5 | sed 's/^ *\([0-9]*\) */> - (\1×) /'
+              sed 's/^slot [0-9]*: //' "$POOL_ROOT/warnings.log" | sort | uniq -c | sort -rn | head -5 | sed 's/^ *\([0-9]*\) */> - (\1×) /'
               echo
             fi
             if [ "$total" -eq 0 ]; then
@@ -374,11 +369,11 @@ jobs:
             fi
             echo "- slots: ${COUNT}"
             echo "- jobs: ${total}, runner time: $((seconds / 60))m $((seconds % 60))s"
-            if [ -s "$POOL_ROOT/rows.md" ]; then
+            if [ -n "$rows" ]; then
               echo
               echo "| slot | workflow / job | ref | run | duration |"
               echo "| --- | --- | --- | --- | --- |"
-              tail -200 "$POOL_ROOT/rows.md"
+              printf '%s\n' "$rows" | tail -200
               if [ "$total" -gt 200 ]; then
                 echo
                 echo "_showing the last 200 of ${total} jobs_"
