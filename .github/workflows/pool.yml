@@ -155,7 +155,10 @@ jobs:
               continue
             fi
             echo "[slot ${i}] registered pool-${GITHUB_RUN_ID}-${i}"
-            ( cd "$dir" && ./run.sh > _log/runner.log 2>&1 ) &
+            # One VM hosts every slot, so a shared HOME lets two jobs write and exec the same file
+            # at once (setup-bun does exactly that and fails with ETXTBSY); give each slot its own.
+            mkdir -p "$dir/home"
+            ( cd "$dir" && HOME="$dir/home" ./run.sh > _log/runner.log 2>&1 ) &
             runner=$!
             echo "$runner" > "$POOL_ROOT/runner-${i}.pid"
             wait "$runner" || true
