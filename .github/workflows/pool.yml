@@ -167,26 +167,24 @@ jobs:
             # The job's own environment names the run it belongs to; the env is only readable from a
             # live worker process, so snapshot it once the worker appears and keep it for the summary.
             rm -f "$dir/job-meta"
+            job_start=""
             while kill -0 "$runner" 2>/dev/null; do
               if [ ! -s "$dir/job-meta" ]; then
                 pid=$(pgrep -f "[e]ph-r${i}/_work/" 2>/dev/null | head -1)
                 if [ -n "$pid" ]; then
+                  [ -n "$job_start" ] || job_start=$(date +%s)
                   if [ -r "/proc/$pid/environ" ]; then
                     tr '\0' '\n' < "/proc/$pid/environ" > "$dir/env.txt"
-                  else
-                    # macOS has no /proc; ps prints the environment after the command line. Values
-                    # containing spaces (workflow names) get split there, which only garbles that cell.
-                    ps eww -p "$pid" -o command= 2>/dev/null | tr ' ' '\n' > "$dir/env.txt"
-                  fi
-                  repo=$(sed -n 's/^GITHUB_REPOSITORY=//p' "$dir/env.txt" | head -1)
-                  run=$(sed -n 's/^GITHUB_RUN_ID=//p' "$dir/env.txt" | head -1)
-                  wf=$(sed -n 's/^GITHUB_WORKFLOW=//p' "$dir/env.txt" | head -1)
-                  job=$(sed -n 's/^GITHUB_JOB=//p' "$dir/env.txt" | head -1)
-                  ref=$(sed -n 's/^GITHUB_HEAD_REF=//p' "$dir/env.txt" | head -1)
-                  [ -n "$ref" ] || ref=$(sed -n 's/^GITHUB_REF_NAME=//p' "$dir/env.txt" | head -1)
-                  rm -f "$dir/env.txt"
-                  if [ -n "$repo" ] && [ -n "$run" ]; then
-                    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$repo" "$run" "$wf" "$job" "$ref" > "$dir/job-meta"
+                    repo=$(sed -n 's/^GITHUB_REPOSITORY=//p' "$dir/env.txt" | head -1)
+                    run=$(sed -n 's/^GITHUB_RUN_ID=//p' "$dir/env.txt" | head -1)
+                    wf=$(sed -n 's/^GITHUB_WORKFLOW=//p' "$dir/env.txt" | head -1)
+                    job=$(sed -n 's/^GITHUB_JOB=//p' "$dir/env.txt" | head -1)
+                    ref=$(sed -n 's/^GITHUB_HEAD_REF=//p' "$dir/env.txt" | head -1)
+                    [ -n "$ref" ] || ref=$(sed -n 's/^GITHUB_REF_NAME=//p' "$dir/env.txt" | head -1)
+                    rm -f "$dir/env.txt"
+                    if [ -n "$repo" ] && [ -n "$run" ]; then
+                      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$repo" "$run" "$wf" "$job" "$ref" > "$dir/job-meta"
+                    fi
                   fi
                 fi
               fi
@@ -196,6 +194,11 @@ jobs:
             if [ -s "$dir/job-meta" ]; then
               IFS=$'\t' read -r start repo run wf job ref < "$dir/job-meta"
               printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$start" "$(date +%s)" "$repo" "$run" "$wf" "$job" "$ref" >> "$POOL_ROOT/jobs.tsv"
+            elif [ -n "$job_start" ]; then
+              # macOS has no /proc and ps hides other processes' environments, so only the runner's
+              # own log can still name the job; the table then has no run link for that row.
+              job=$(grep -ho '"jobDisplayName": "[^"]*"' "$dir"/_diag/Worker_*.log 2>/dev/null | tail -1 | cut -d'"' -f4)
+              [ -n "$job" ] && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$job_start" "$(date +%s)" "" "" "" "$job" "" >> "$POOL_ROOT/jobs.tsv"
             fi
             echo "[slot ${i}] runner exited"
           done
@@ -300,7 +303,9 @@ jobs:
               total=$((total + 1))
               seconds=$((seconds + dur))
               if [ "$dur" -ge 60 ]; then pretty="$((dur / 60))m$((dur % 60))s"; else pretty="${dur}s"; fi
-              echo "| ${slot} | ${wf} / ${job} | ${ref} | [${run}](https://github.com/${repo}/actions/runs/${run}) | ${pretty} |" >> "$POOL_ROOT/rows.md"
+              if [ -n "$wf" ] && [ -n "$job" ]; then label="${wf} / ${job}"; else label="${job:-$wf}"; fi
+              if [ -n "$run" ]; then runcell="[${run}](https://github.com/${repo}/actions/runs/${run})"; else runcell="-"; fi
+              echo "| ${slot} | ${label} | ${ref:--} | ${runcell} | ${pretty} |" >> "$POOL_ROOT/rows.md"
             done < "$POOL_ROOT/jobs.tsv"
           fi
           {
