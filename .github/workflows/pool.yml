@@ -145,12 +145,14 @@ jobs:
               "https://api.github.com/orgs/promplate/actions/runners/registration-token" | jq -r .token)
             if [ -z "$tok" ]; then
               echo "[slot ${i}] could not get a registration token; retrying in 15s" >&2
+              echo "slot ${i}: could not get a registration token" >> "$POOL_ROOT/warnings.log"
               sleep 15
               continue
             fi
             if ! ( cd "$dir" && ./config.sh --url https://github.com/promplate --token "$tok" \
                 --ephemeral --unattended --replace --name "pool-${GITHUB_RUN_ID}-${i}" --labels ephemeral >/dev/null ); then
               echo "[slot ${i}] runner configuration failed; retrying in 15s" >&2
+              echo "slot ${i}: runner configuration failed" >> "$POOL_ROOT/warnings.log"
               sleep 15
               continue
             fi
@@ -227,7 +229,11 @@ jobs:
             if [ "$busy" -eq 0 ]; then idle=$((idle + 1)); else idle=0; fi
             if [ "$idle" -ge $((IDLE_MINUTES * 2)) ]; then echo "[pool] idle for ${IDLE_MINUTES}m, stopping"; break; fi
             if [ "$SECONDS" -ge "$deadline" ]; then echo "[pool] hit the ${MAX_MINUTES}m cap, stopping"; break; fi
-            if [ "$alive" -eq 0 ]; then echo "[pool] every slot died" >&2; exit 1; fi
+            if [ "$alive" -eq 0 ]; then
+              echo "[pool] every slot died" >&2
+              echo "every slot died before the pool went idle" >> "$POOL_ROOT/warnings.log"
+              exit 1
+            fi
             sleep 30
           done
           # Stop spawning, then let busy slots finish their job before the VM is torn down. Idle
@@ -244,7 +250,11 @@ jobs:
           done
           grace=$((SECONDS + (355 - MAX_MINUTES) * 60))
           while pgrep -f "[e]ph-r[0-9]+/_work/" >/dev/null; do
-            if [ "$SECONDS" -ge "$grace" ]; then echo "[pool] gave up waiting for running jobs at the job timeout"; break; fi
+            if [ "$SECONDS" -ge "$grace" ]; then
+              echo "[pool] gave up waiting for running jobs at the job timeout"
+              echo "gave up waiting for running jobs at the job timeout" >> "$POOL_ROOT/warnings.log"
+              break
+            fi
             sleep 10
           done
           echo "[pool] stopped"
@@ -289,6 +299,18 @@ jobs:
           {
             echo "### pool summary"
             echo
+            if [ -s "$POOL_ROOT/warnings.log" ]; then
+              warnings=$(wc -l < "$POOL_ROOT/warnings.log" | tr -d ' ')
+              echo "> [!CAUTION]"
+              echo "> ${warnings} warning(s) during this pool run:"
+              sort "$POOL_ROOT/warnings.log" | uniq -c | sort -rn | head -5 | sed 's/^ *\([0-9]*\) */> - (\1×) /'
+              echo
+            fi
+            if [ "$total" -eq 0 ]; then
+              echo "> [!NOTE]"
+              echo "> The pool exited without taking a job."
+              echo
+            fi
             echo "- slots: ${COUNT}"
             echo "- jobs: ${total}, runner time: $((seconds / 60))m $((seconds % 60))s"
             if [ -s "$POOL_ROOT/rows.md" ]; then
