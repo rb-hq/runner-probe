@@ -1,0 +1,264 @@
+name: pool
+
+# Semaphore mode: keep `count` runner slots alive on this VM. Every ephemeral runner takes one job and
+# exits, so each slot immediately registers a fresh one and pulls the next job. Concurrency stays flat
+# instead of decaying like a batch spin; the workflow only returns once the queue is empty (or capped).
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: concurrent runner slots kept alive (1-20)
+        required: true
+        default: "20"
+        type: string
+      runs-on:
+        description: runner image
+        required: true
+        default: ubuntu-26.04
+        type: choice
+        options:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+          - macos-26-intel
+          - xcode-27
+      repo:
+        description: repository whose queue this pool drains
+        required: true
+        default: promplate/platform
+        type: string
+      workflow:
+        description: queued workflow name to wait for, empty counts every queued run
+        required: false
+        default: Agentic Automation
+        type: string
+      idle-minutes:
+        description: stop after this many minutes with an empty queue (1-60)
+        required: true
+        default: "3"
+        type: string
+      max-minutes:
+        description: hard cap for the whole pool (10-300)
+        required: true
+        default: "120"
+        type: string
+
+jobs:
+  pool:
+    # The drain grace after max-minutes needs headroom inside the job timeout.
+    timeout-minutes: 355
+    runs-on: ${{ inputs.runs-on }}
+    env:
+      ADMIN_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
+      GH_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
+      COUNT: ${{ inputs.count }}
+      REPO: ${{ inputs.repo }}
+      WORKFLOW: ${{ inputs.workflow }}
+      IDLE_MINUTES: ${{ inputs.idle-minutes }}
+      MAX_MINUTES: ${{ inputs.max-minutes }}
+    steps:
+      - name: start the pool
+        run: |
+          set -euo pipefail
+          case "$COUNT" in ''|*[!0-9]*) echo "count must be an integer 1-20" >&2; exit 1;; esac
+          if [ "$COUNT" -lt 1 ] || [ "$COUNT" -gt 20 ]; then echo "count must be an integer 1-20" >&2; exit 1; fi
+          case "$IDLE_MINUTES" in ''|*[!0-9]*) echo "idle-minutes must be an integer 1-60" >&2; exit 1;; esac
+          if [ "$IDLE_MINUTES" -lt 1 ] || [ "$IDLE_MINUTES" -gt 60 ]; then echo "idle-minutes must be an integer 1-60" >&2; exit 1; fi
+          case "$MAX_MINUTES" in ''|*[!0-9]*) echo "max-minutes must be an integer 10-300" >&2; exit 1;; esac
+          if [ "$MAX_MINUTES" -lt 10 ] || [ "$MAX_MINUTES" -gt 300 ]; then echo "max-minutes must be an integer 10-300" >&2; exit 1; fi
+          # Jobs must not inherit these: GH_TOKEN in the environment overrides the App token the review
+          # action writes into GH_CONFIG_DIR, and the runners' jobs would then fail with HTTP 403.
+          admin="$ADMIN_TOKEN"
+          unset ADMIN_TOKEN GH_TOKEN
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64) pkg=linux-x64 ;;
+            Linux/aarch64|Linux/arm64) pkg=linux-arm64 ;;
+            Darwin/x86_64) pkg=osx-x64 ;;
+            Darwin/arm64) pkg=osx-arm64 ;;
+            *) echo "unsupported platform $(uname -s)/$(uname -m)" >&2; exit 1 ;;
+          esac
+          POOL_ROOT="$RUNNER_TEMP/pool"
+          export POOL_ROOT
+          echo "POOL_ROOT=$POOL_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$POOL_ROOT"
+          touch "$POOL_ROOT/keep-alive"
+          date -u +%Y-%m-%dT%H:%M:%SZ > "$POOL_ROOT/started_at"
+          # The slot loops re-register forever, so the admin token is handed over in a private file
+          # instead of a command line, and the workers run without it in their environment.
+          ( umask 077; printf '%s' "$admin" > "$POOL_ROOT/admin-token" )
+          # Best-effort redaction: this log is public, so scrub common secret shapes before forwarding.
+          cat > "$POOL_ROOT/lib.sh" <<'LIB'
+          redact() {
+            perl -pe 'BEGIN{$|=1}
+              s/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED-GH-TOKEN]/g;
+              s/github_pat_[A-Za-z0-9_]{20,}/[REDACTED-GH-TOKEN]/g;
+              s/\b(sk-[A-Za-z0-9_-]{16,})/[REDACTED-KEY]/g;
+              s/\bAKIA[0-9A-Z]{16}\b/[REDACTED-KEY]/g;
+              s/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/[REDACTED-JWT]/g;
+              s/(Bearer\s+)[A-Za-z0-9._~+\/=-]{12,}/$1[REDACTED]/gi;
+              s/(-----BEGIN [A-Z ]*PRIVATE KEY-----).*/$1 [REDACTED]/g;
+              s/^[A-Za-z0-9+\/]{60,}={0,2}$/[REDACTED-BASE64]/;
+              s/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/[REDACTED-EMAIL]/g;
+            '
+          }
+          # One flat stream: each line is tagged with its slot and printed as it came. GitHub's own
+          # ::group:: markers are not re-emitted here, because several runners' markers would
+          # interleave into invalid nesting; prefixed with the tag, they display as literal text.
+          mux_line() {
+            palette=(31 32 33 34 35 36 91 92 93 94 95 96)
+            c=${palette[$((($1 - 1) % 12))]}
+            printf '\033[%sm[r%s]\033[0m %s\n' "$c" "$1" "$2"
+          }
+          LIB
+          # The review action installs uv itself when missing, but its installer has no download
+          # timeout and has hung here, so fetch the pinned release tarball before any job starts.
+          if ! command -v uvx >/dev/null 2>&1; then
+            case "$pkg" in
+              linux-x64) uv_triple=x86_64-unknown-linux-gnu ;;
+              linux-arm64) uv_triple=aarch64-unknown-linux-gnu ;;
+              osx-x64) uv_triple=x86_64-apple-darwin ;;
+              osx-arm64) uv_triple=aarch64-apple-darwin ;;
+            esac
+            echo "installing uv ${uv_triple}"
+            if curl -fsSL --connect-timeout 10 --max-time 120 -o "$POOL_ROOT/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-${uv_triple}.tar.gz"; then
+              sudo mkdir -p /usr/local/bin
+              sudo tar xzf "$POOL_ROOT/uv.tar.gz" -C /usr/local/bin --strip-components=1
+              echo "uv installed"
+            else
+              echo "uv download failed; jobs that need uvx may fail"
+            fi
+          fi
+          ver=2.338.2
+          echo "downloading actions runner ${pkg}"
+          curl -fsSL --connect-timeout 10 --max-time 180 -o "$POOL_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
+          # System packages install once; racing a copy per slot only fights over the dpkg lock.
+          mkdir -p "$POOL_ROOT/base"
+          tar xzf "$POOL_ROOT/runner.tar.gz" -C "$POOL_ROOT/base"
+          (cd "$POOL_ROOT/base" && { [ ! -f ./bin/installdependencies.sh ] || ./bin/installdependencies.sh >/dev/null 2>&1; }) || true
+          rm -rf "$POOL_ROOT/base"
+          cat > "$POOL_ROOT/slot.sh" <<'SLOT'
+          #!/bin/bash
+          set -uo pipefail
+          i="$1"
+          source "$POOL_ROOT/lib.sh"
+          admin=$(cat "$POOL_ROOT/admin-token")
+          while [ -e "$POOL_ROOT/keep-alive" ]; do
+            dir="$HOME/eph-r${i}"
+            rm -rf "$dir"
+            mkdir -p "$dir/_log"
+            tar xzf "$POOL_ROOT/runner.tar.gz" -C "$dir"
+            tok=$(curl -fsS -X POST -H "authorization: Bearer ${admin}" -H "accept: application/vnd.github+json" \
+              "https://api.github.com/orgs/promplate/actions/runners/registration-token" | jq -r .token)
+            if [ -z "$tok" ]; then
+              echo "[slot ${i}] could not get a registration token; retrying in 15s" >&2
+              sleep 15
+              continue
+            fi
+            if ! ( cd "$dir" && ./config.sh --url https://github.com/promplate --token "$tok" \
+                --ephemeral --unattended --replace --name "pool-${GITHUB_RUN_ID}-${i}" --labels ephemeral >/dev/null ); then
+              echo "[slot ${i}] runner configuration failed; retrying in 15s" >&2
+              sleep 15
+              continue
+            fi
+            echo "[slot ${i}] registered pool-${GITHUB_RUN_ID}-${i}"
+            ( cd "$dir" && ./run.sh > _log/runner.log 2>&1 ) &
+            runner=$!
+            echo "$runner" > "$POOL_ROOT/runner-${i}.pid"
+            wait "$runner" || true
+            echo "[slot ${i}] runner exited"
+          done
+          SLOT
+          i=1
+          while [ "$i" -le "$COUNT" ]; do
+            nohup bash "$POOL_ROOT/slot.sh" "$i" > "$POOL_ROOT/slot-${i}.log" 2>&1 &
+            echo $! > "$POOL_ROOT/slot-${i}.pid"
+            i=$((i + 1))
+          done
+          echo "started ${COUNT} runner slots"
+
+      - name: keep the pool full until the queue is empty
+        run: |
+          set -euo pipefail
+          . "$POOL_ROOT/lib.sh"
+          queued_runs() {
+            local total=0 n
+            for page in 1 2; do
+              n=$(gh api "repos/${REPO}/actions/runs?status=queued&per_page=100&page=${page}" \
+                --jq '[.workflow_runs[] | select(.name=="'"${WORKFLOW}"'")] | length' 2>/dev/null || echo 0)
+              total=$((total + n))
+            done
+            echo "$total"
+          }
+          # The bracket keeps pgrep's own command line from matching the pattern it searches for.
+          slot_busy() {
+            pgrep -f "[e]ph-r$1/_work/" >/dev/null
+          }
+          slot_alive() {
+            kill -0 "$(cat "$POOL_ROOT/slot-$1.pid" 2>/dev/null)" 2>/dev/null
+          }
+          quiet=0
+          stall=0
+          last_total=""
+          deadline=$((SECONDS + MAX_MINUTES * 60))
+          while :; do
+            total=$(queued_runs)
+            busy=0
+            alive=0
+            i=1
+            while [ "$i" -le "$COUNT" ]; do
+              if slot_busy "$i"; then busy=$((busy + 1)); fi
+              if slot_alive "$i"; then alive=$((alive + 1)); fi
+              i=$((i + 1))
+            done
+            echo "[pool] queued runs: ${total}, busy slots: ${busy}/${COUNT}, alive slots: ${alive}/${COUNT}"
+            if [ "$total" -eq 0 ]; then quiet=$((quiet + 1)); else quiet=0; fi
+            if [ "$total" = "$last_total" ] && [ "$busy" -eq 0 ]; then
+              stall=$((stall + 1))
+              if [ $((stall % 30)) -eq 0 ]; then
+                echo "[pool] warning: no queue progress for $((stall / 2)) minutes and no job running"
+              fi
+            else
+              stall=0
+            fi
+            last_total="$total"
+            if [ "$quiet" -ge $((IDLE_MINUTES * 2)) ]; then echo "[pool] queue empty for ${IDLE_MINUTES}m, stopping"; break; fi
+            if [ "$SECONDS" -ge "$deadline" ]; then echo "[pool] hit the ${MAX_MINUTES}m cap, stopping"; break; fi
+            if [ "$alive" -eq 0 ]; then echo "[pool] every slot died" >&2; exit 1; fi
+            sleep 30
+          done
+          # Stop spawning, then let busy slots finish their job before the VM is torn down. Idle
+          # runners would listen forever, so they are killed outright; their registrations are
+          # removed in the cleanup step.
+          rm -f "$POOL_ROOT/keep-alive"
+          i=1
+          while [ "$i" -le "$COUNT" ]; do
+            if ! slot_busy "$i"; then
+              kill "$(cat "$POOL_ROOT/runner-$i.pid" 2>/dev/null)" 2>/dev/null || true
+              kill "$(cat "$POOL_ROOT/slot-$i.pid" 2>/dev/null)" 2>/dev/null || true
+            fi
+            i=$((i + 1))
+          done
+          grace=$((SECONDS + 1500))
+          while pgrep -f "[e]ph-r[0-9]+/_work/" >/dev/null; do
+            if [ "$SECONDS" -ge "$grace" ]; then echo "[pool] gave up waiting for running jobs after 25m"; break; fi
+            sleep 10
+          done
+          echo "[pool] stopped"
+
+      - name: tear the pool down
+        if: always()
+        run: |
+          set -uo pipefail
+          if [ -n "${POOL_ROOT:-}" ] && [ -d "$POOL_ROOT" ]; then
+            rm -f "$POOL_ROOT/keep-alive"
+            for f in "$POOL_ROOT"/slot-*.pid "$POOL_ROOT"/runner-*.pid; do
+              [ -e "$f" ] || continue
+              kill "$(cat "$f" 2>/dev/null)" 2>/dev/null || true
+            done
+          fi
+          # Ephemeral runners unregister themselves after a job, but killed ones stay behind as offline
+          # entries; delete anything this run registered before the VM disappears.
+          gh api "/orgs/promplate/actions/runners?per_page=100" --paginate \
+            --jq '.runners[] | select(.name | startswith("pool-'"${GITHUB_RUN_ID}"'-")) | .id' 2>/dev/null \
+            | while read -r id; do [ -n "$id" ] && gh api -X DELETE "/orgs/promplate/actions/runners/${id}" >/dev/null 2>&1 || true; done
+          echo "[pool] cleanup done"
