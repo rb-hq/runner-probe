@@ -48,9 +48,13 @@ jobs:
     # The drain grace after max-minutes needs headroom inside the job timeout.
     timeout-minutes: 355
     runs-on: ${{ inputs.runs-on }}
+    permissions:
+      actions: read
+      contents: read
     env:
       ADMIN_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
       GH_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
+      COUNT_TOKEN: ${{ github.token }}
       COUNT: ${{ inputs.count }}
       REPO: ${{ inputs.repo }}
       WORKFLOW: ${{ inputs.workflow }}
@@ -180,11 +184,15 @@ jobs:
         run: |
           set -euo pipefail
           . "$POOL_ROOT/lib.sh"
+          # The count rides on this workflow's own token: the admin token is shared with the probe
+          # account's other automation and can be exhausted by unrelated traffic.
+          export GH_TOKEN="$COUNT_TOKEN"
           queued_runs() {
             local total=0 n
             for page in 1 2; do
               n=$(gh api "repos/${REPO}/actions/runs?status=queued&per_page=100&page=${page}" \
-                --jq '[.workflow_runs[] | select(.name=="'"${WORKFLOW}"'")] | length' 2>/dev/null || echo 0)
+                --jq '[.workflow_runs[] | select(.name=="'"${WORKFLOW}"'")] | length' 2>/dev/null || true)
+              case "$n" in ''|*[!0-9]*) return 1 ;; esac
               total=$((total + n))
             done
             echo "$total"
@@ -201,7 +209,11 @@ jobs:
           last_total=""
           deadline=$((SECONDS + MAX_MINUTES * 60))
           while :; do
-            total=$(queued_runs)
+            if ! total=$(queued_runs); then
+              echo "[pool] queue count unavailable; keeping the pool alive"
+              sleep 30
+              continue
+            fi
             busy=0
             alive=0
             i=1
@@ -260,5 +272,5 @@ jobs:
           # entries; delete anything this run registered before the VM disappears.
           gh api "/orgs/promplate/actions/runners?per_page=100" --paginate \
             --jq '.runners[] | select(.name | startswith("pool-'"${GITHUB_RUN_ID}"'-")) | .id' 2>/dev/null \
-            | while read -r id; do [ -n "$id" ] && gh api -X DELETE "/orgs/promplate/actions/runners/${id}" >/dev/null 2>&1 || true; done
+            | while read -r id; do [ -n "$id" ] && gh api -X DELETE "/orgs/promplate/actions/runners/${id}" >/dev/null 2>&1 || true; done || true
           echo "[pool] cleanup done"
