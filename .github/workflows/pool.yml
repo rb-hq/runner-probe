@@ -214,7 +214,9 @@ jobs:
           # two seconds.
           busy_slots=" "
           scan_busy() {
-            busy_slots=" $( (pgrep -fl "[e]ph-r[0-9]+/_work/" 2>/dev/null || true) | sed -n 's/.*eph-r\([0-9][0-9]*\)\/_work\/.*/ \1/p' | tr '\n' ' ') "
+            # ps prints full argv on both Linux and macOS (`-ww` defeats width truncation); pgrep's
+            # listing shows the process name on Linux, not the command line, so it cannot find slots.
+            busy_slots=" $(ps -ww -A -o args= | sed -n 's/.*eph-r\([0-9][0-9]*\)\/_work\/.*/ \1/p' | tr '\n' ' ') "
           }
           slot_busy() { case "$busy_slots" in *" $1 "*) return 0;; esac; return 1; }
           slot_alive() {
