@@ -324,9 +324,6 @@ jobs:
             if [ "$keys" != "$last_keys" ] || [ "$now" -ge "$next_status" ] || [ "$cpu_move" -gt 5 ] || [ "$mem_move" -gt 5 ]; then
               mem_field=${mem%% *}
               mem_used_num=${mem_field%%/*}
-              mem_rest=${mem#* }
-              swap_field=${mem_rest%% *}
-              swap_used_num=${swap_field%%/*}
               gray=$'\033[90m'; red=$'\033[31m'; green=$'\033[32m'; bold=$'\033[1m'; off=$'\033[0m'
               # Every metric carries an arrow when it moved since the last printed line; a metric
               # that crossed the print threshold is bold. The arrow replaces a space so the columns
@@ -348,14 +345,13 @@ jobs:
               if [ "$rel" -ge 3600 ]; then rel_pretty="$((rel / 3600))h$((rel % 3600 / 60))m"
               elif [ "$rel" -ge 60 ]; then rel_pretty="$((rel / 60))m"
               else rel_pretty="${rel}s"; fi
-              printf '[pool] %s +%s busy=%s alive=%s load=%s cpu=%s mem=%s swap=%s |%b\n' \
+              printf '[pool] %s +%s busy=%s alive=%s load=%s cpu=%s mem=%s |%b\n' \
                 "$(date -d "@$now" +%H:%M 2>/dev/null || date -r "$now" +%H:%M)" "$rel_pretty" \
                 "$(metric "$busy" "$busy/$COUNT" '' "${last_busy:-}")" \
                 "$(metric "$alive" "$alive/$COUNT" '' "${last_alive:-}")" \
                 "$(metric "$load_now" "$load_now" '' "${last_load:-}")" \
                 "$(metric "$cpu_avg" "$cpu_avg" '%' "${last_cpu:-}" "$strong_cpu")" \
-                "$(metric "$mem_used_num" "$mem_field" '' "${last_mem_used:-}" "$strong_mem")" \
-                "$(metric "$swap_used_num" "$swap_field" '' "${last_swap_used:-}")" \
+                "$(metric "$mem_used_num" "$mem_field ($mem_now%)" '' "${last_mem_used:-}" "$strong_mem")" \
                 "$jobs"
               last_keys="$keys"
               last_cpu=$cpu_avg
@@ -364,7 +360,6 @@ jobs:
               last_alive=$alive
               last_load=$load_now
               last_mem_used=$mem_used_num
-              last_swap_used=$swap_used_num
               next_status=$((now + 60))
             fi
             if [ "$busy" -eq 0 ]; then [ -n "$idle_since" ] || idle_since=$now; else idle_since=""; fi
