@@ -210,9 +210,13 @@ jobs:
         run: |
           set -euo pipefail
           # The bracket keeps pgrep's own command line from matching the pattern it searches for.
-          slot_busy() {
-            pgrep -f "[e]ph-r$1/_work/" >/dev/null
+          # One scan per tick serves every slot; a per-slot pgrep would fork COUNT processes every
+          # two seconds.
+          busy_slots=" "
+          scan_busy() {
+            busy_slots=" $( (pgrep -fl "[e]ph-r[0-9]+/_work/" 2>/dev/null || true) | sed -n 's/.*eph-r\([0-9][0-9]*\)\/_work\/.*/ \1/p' | tr '\n' ' ') "
           }
+          slot_busy() { case "$busy_slots" in *" $1 "*) return 0;; esac; return 1; }
           slot_alive() {
             [ -e "$POOL_ROOT/slot-$1.pid" ] && kill -0 "$(<"$POOL_ROOT/slot-$1.pid")" 2>/dev/null
           }
@@ -221,37 +225,20 @@ jobs:
           load1() {
             if [ -r /proc/loadavg ]; then cut -d' ' -f1 /proc/loadavg; else sysctl -n vm.loadavg | awk '{print $2}'; fi
           }
-          # /proc/stat counters are cumulative, so each tick turns the delta since the previous
-          # sample into a percentage; the caller averages a few ticks into a 5-second reading.
-          # macOS has no /proc and reports lifetime per-process percentages, averaged over cores.
-          cpu_tick() {
-            if [ -r /proc/stat ]; then
-              read -r _ u n s i w irq sirq st _ < /proc/stat
-              t=$((u + n + s + i + w + irq + sirq + st)); id=$((i + w))
-              if [ -n "${cpu_t:-}" ] && [ "$t" -gt "$cpu_t" ]; then
-                echo $((100 * (t - cpu_t - id + cpu_i) / (t - cpu_t)))
-              else
-                echo 0
-              fi
-              cpu_t=$t; cpu_i=$id
-            else
-              ps -A -o %cpu= | awk -v n="$(sysctl -n hw.ncpu)" '{s += $1} END {printf "%d", s / n}'
-            fi
-          }
           memstat() {
             if [ -r /proc/meminfo ]; then
-              awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}/SwapTotal/{st=$2}/SwapFree/{sf=$2}END{printf "%d/%dM %d/%dM %d", (t-a)/1024, t/1024, (st-sf)/1024, st/1024, 100*(t-a)/t}' /proc/meminfo
+              awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{printf "%d/%dM %d", (t-a)/1024, t/1024, 100*(t-a)/t}' /proc/meminfo
             else
               total=$(( $(sysctl -n hw.memsize) / 1048576 ))
               vm_stat | awk -v t="$total" \
-                '/page size of/{gsub(/[^0-9]/, "", $0); page=$0} /Pages free/{gsub(/[^0-9]/, "", $0); free=$0} END{used=t - free*page/1048576; printf "%d/%dM -/-M %d", used, t, 100*used/t}'
+                '/page size of/{gsub(/[^0-9]/, "", $0); page=$0} /Pages free/{gsub(/[^0-9]/, "", $0); free=$0} END{used=t - free*page/1048576; printf "%d/%dM %d", used, t, 100*used/t}'
             fi
           }
           # The loop polls every couple of seconds, so a job starting or exiting prints as it
           # happens; otherwise a heartbeat keeps the elapsed times fresh once a minute. Job names
           # come from the diag log and are cached per job.
           slot_job() {
-            if [ -s "$POOL_ROOT/slot-$1.name" ]; then cat "$POOL_ROOT/slot-$1.name"; return; fi
+            if [ -s "$POOL_ROOT/slot-$1.name" ]; then printf '%s' "$(<"$POOL_ROOT/slot-$1.name")"; return; fi
             name=$(bash "$POOL_ROOT/job-name.sh" "$HOME/eph-r$1")
             [ -n "$name" ] && printf '%s' "$name" > "$POOL_ROOT/slot-$1.name"
             echo "$name"
@@ -266,6 +253,7 @@ jobs:
           deadline=$((SECONDS + MAX_MINUTES * 60))
           while :; do
             now=$(date +%s)
+            scan_busy
             busy=0
             alive=0
             jobs=""
@@ -289,40 +277,52 @@ jobs:
                 # The job-record page mirrors all steps, so it is skipped by the worker's jobId.
                 dir="$HOME/eph-r$i"
                 if [ ! -s "$POOL_ROOT/slot-$i.jobid" ]; then
-                  grep -ho '"jobId": "[^"]*"' "$dir"/_diag/Worker_*.log 2>/dev/null | head -1 | cut -d'"' -f4 > "$POOL_ROOT/slot-$i.jobid" || true
+                  grep -m1 -ho '"jobId": "[^"]*"' "$dir"/_diag/Worker_*.log 2>/dev/null | cut -d'"' -f4 > "$POOL_ROOT/slot-$i.jobid" || true
                 fi
-                jid=$(cat "$POOL_ROOT/slot-$i.jobid" 2>/dev/null || true)
-                seen=" $(cat "$POOL_ROOT/slot-$i.steps" 2>/dev/null || true) "
+                jid=""; [ -s "$POOL_ROOT/slot-$i.jobid" ] && jid=$(<"$POOL_ROOT/slot-$i.jobid")
+                seen=" "; [ -s "$POOL_ROOT/slot-$i.steps" ] && seen=" $(<"$POOL_ROOT/slot-$i.steps") "
                 for page in "$dir"/_diag/pages/*.log; do
                   [ -e "$page" ] || continue
-                  rec=$(basename "$page" | cut -d_ -f2)
+                  rec=${page##*/}; rec=${rec#*_}; rec=${rec%%_*}
                   [ "$rec" = "$jid" ] && continue
                   case "$seen" in *" $rec "*) continue ;; esac
                   echo "$rec" >> "$POOL_ROOT/slot-$i.steps"
                   seen="$seen $rec "
                   label=$(grep -m1 '^##\[group\]' "$page" 2>/dev/null | sed 's/^##\[group\]//' | cut -c1-64)
                   [ -n "$label" ] || label="step"
-                  step_secs=$((now - $(<"$POOL_ROOT/slot-$i.start" 2>/dev/null || echo "$now")))
+                  step_secs=$secs
                   if [ "$step_secs" -ge 60 ]; then step_pretty="$((step_secs / 60))m$((step_secs % 60))s"; else step_pretty="${step_secs}s"; fi
                   printf '\033[%sm[r%s]\033[0m %s: %s (+%s)\n' "$c" "$i" "$short" "$label" "$step_pretty"
                 done
               else
-                [ -e "$POOL_ROOT/slot-$i.start" ] && rm -f "$POOL_ROOT/slot-$i.start" "$POOL_ROOT/slot-$i.name" "$POOL_ROOT/slot-$i.steps" "$POOL_ROOT/slot-$i.jobid"
+                rm -f "$POOL_ROOT/slot-$i.start" "$POOL_ROOT/slot-$i.name" "$POOL_ROOT/slot-$i.steps" "$POOL_ROOT/slot-$i.jobid"
               fi
               if slot_alive "$i"; then alive=$((alive + 1)); fi
               i=$((i + 1))
             done
             # A three-tick average is the ~5-second reading both the log and the change trigger use,
             # so a single spiky sample does not print a line on its own.
-            cpu_now=$(cpu_tick)
+            # /proc/stat counters are cumulative, so each tick turns the delta since the previous
+            # sample into a percentage; the average below is the 5-second reading. The counters stay
+            # in shell variables because a command substitution would lose any updates.
+            # macOS has no /proc and reports lifetime per-process percentages, averaged over cores.
+            if [ -r /proc/stat ]; then
+              read -r _ u n s i w irq sirq st _ < /proc/stat
+              ct=$((u + n + s + i + w + irq + sirq + st)); ci=$((i + w))
+              cpu_now=0
+              if [ -n "${cpu_t:-}" ] && [ "$ct" -gt "$cpu_t" ]; then cpu_now=$((100 * (ct - cpu_t - ci + cpu_i) / (ct - cpu_t))); fi
+              cpu_t=$ct; cpu_i=$ci
+            else
+              cpu_now=$(ps -A -o %cpu= | awk -v n="$(sysctl -n hw.ncpu)" '{s += $1} END {printf "%d", s / n}')
+            fi
             mem=$(memstat)
             mem_now=${mem##* }
             cpu_avg=$(( (cpu_now + ${cpu_p1:-$cpu_now} + ${cpu_p2:-$cpu_now}) / 3 ))
             mem_avg=$(( (mem_now + ${mem_p1:-$mem_now} + ${mem_p2:-$mem_now}) / 3 ))
             cpu_p2=${cpu_p1:-$cpu_now}; cpu_p1=$cpu_now
             mem_p2=${mem_p1:-$mem_now}; mem_p1=$mem_now
-            cpu_delta=$((cpu_avg - ${last_cpu:-$cpu_avg})); cpu_move=$cpu_delta; if [ "$cpu_move" -lt 0 ]; then cpu_move=$(( -cpu_move )); fi
-            mem_delta=$((mem_avg - ${last_mem:-$mem_avg})); mem_move=$mem_delta; if [ "$mem_move" -lt 0 ]; then mem_move=$(( -mem_move )); fi
+            cpu_move=$((cpu_avg - ${last_cpu:-$cpu_avg})); if [ "$cpu_move" -lt 0 ]; then cpu_move=$(( -cpu_move )); fi
+            mem_move=$((mem_avg - ${last_mem:-$mem_avg})); if [ "$mem_move" -lt 0 ]; then mem_move=$(( -mem_move )); fi
             if [ "$keys" != "$last_keys" ] || [ "$now" -ge "$next_status" ] || [ "$cpu_move" -gt 5 ] || [ "$mem_move" -gt 5 ]; then
               mem_field=${mem%% *}
               mem_used_num=${mem_field%%/*}
@@ -330,17 +330,15 @@ jobs:
               # Every metric carries an arrow when it moved since the last printed line; a metric
               # that crossed the print threshold is bold. The arrow replaces a space so the columns
               # stay aligned.
-              metric() { # compare-value display suffix previous strong
-                dir=$(awk -v a="$1" -v b="${4:-$1}" 'BEGIN{ print (a+0 > b+0) ? 1 : (a+0 < b+0 ? -1 : 0) }')
-                case "$dir" in
-                  1) color=$red; arrow="↑";;
-                  -1) color=$green; arrow="↓";;
-                  *) color=$gray; arrow=" ";;
-                esac
-                [ "${5:-}" = strong ] && color="${bold}${color}"
-                printf '%s' "${color}${arrow}$2$3${off}"
+              metric() { # compare display previous strong
+                if [ "$1" -eq "${3:-$1}" ]; then color=$gray; arrow=" "
+                elif [ "$1" -gt "${3:-$1}" ]; then color=$red; arrow="↑"
+                else color=$green; arrow="↓"; fi
+                [ "${4:-}" = strong ] && color="${bold}${color}"
+                printf '%s' "${color}${arrow}$2${off}"
               }
               load_now=$(load1)
+              load_cmp=$(awk -v v="$load_now" 'BEGIN{ printf "%d", v * 100 }')
               strong_cpu=""; [ "$cpu_move" -gt 5 ] && strong_cpu=strong
               strong_mem=""; [ "$mem_move" -gt 5 ] && strong_mem=strong
               rel=$((now - pool_start))
@@ -349,16 +347,16 @@ jobs:
               else rel_pretty="${rel}s"; fi
               printf '[pool] %s +%s busy=%s load=%s cpu=%s mem=%s |%b\n' \
                 "$(date -d "@$now" +%H:%M 2>/dev/null || date -r "$now" +%H:%M)" "$rel_pretty" \
-                "$(metric "$busy" "$busy/$COUNT" '' "${last_busy:-}")" \
-                "$(metric "$load_now" "$load_now" '' "${last_load:-}")" \
-                "$(metric "$cpu_avg" "$cpu_avg" '%' "${last_cpu:-}" "$strong_cpu")" \
-                "$(metric "$mem_used_num" "$mem_field ($mem_now%)" '' "${last_mem_used:-}" "$strong_mem")" \
+                "$(metric "$busy" "$busy/$COUNT" "${last_busy:-}")" \
+                "$(metric "$load_cmp" "$load_now" "${last_load:-}")" \
+                "$(metric "$cpu_avg" "$cpu_avg%" "${last_cpu:-}" "$strong_cpu")" \
+                "$(metric "$mem_used_num" "$mem_field ($mem_now%)" "${last_mem_used:-}" "$strong_mem")" \
                 "$jobs"
               last_keys="$keys"
               last_cpu=$cpu_avg
               last_mem=$mem_avg
               last_busy=$busy
-              last_load=$load_now
+              last_load=$load_cmp
               last_mem_used=$mem_used_num
               next_status=$((now + 60))
             fi
