@@ -209,7 +209,6 @@ jobs:
       - name: keep the pool full until it sits idle
         run: |
           set -euo pipefail
-          # The bracket keeps pgrep's own command line from matching the pattern it searches for.
           # One scan per tick serves every slot; a per-slot pgrep would fork COUNT processes every
           # two seconds.
           busy_slots=" "
@@ -279,7 +278,7 @@ jobs:
                 # The job-record page mirrors all steps, so it is skipped by the worker's jobId.
                 dir="$HOME/eph-r$i"
                 if [ ! -s "$POOL_ROOT/slot-$i.jobid" ]; then
-                  grep -m1 -ho '"jobId": "[^"]*"' "$dir"/_diag/Worker_*.log 2>/dev/null | cut -d'"' -f4 > "$POOL_ROOT/slot-$i.jobid" || true
+                  grep -m1 -ho '"jobId": "[^"]*"' "$dir"/_diag/Worker_*.log 2>/dev/null | head -1 | cut -d'"' -f4 > "$POOL_ROOT/slot-$i.jobid" || true
                 fi
                 jid=""; [ -s "$POOL_ROOT/slot-$i.jobid" ] && jid=$(<"$POOL_ROOT/slot-$i.jobid")
                 seen=" "; [ -s "$POOL_ROOT/slot-$i.steps" ] && seen=" $(<"$POOL_ROOT/slot-$i.steps") "
