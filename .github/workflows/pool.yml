@@ -297,15 +297,24 @@ jobs:
             mem_avg=$(( (mem_now + ${mem_p1:-$mem_now} + ${mem_p2:-$mem_now}) / 3 ))
             cpu_p2=${cpu_p1:-$cpu_now}; cpu_p1=$cpu_now
             mem_p2=${mem_p1:-$mem_now}; mem_p1=$mem_now
-            cpu_move=$((cpu_avg - ${last_cpu:-$cpu_avg})); if [ "$cpu_move" -lt 0 ]; then cpu_move=$(( -cpu_move )); fi
-            mem_move=$((mem_avg - ${last_mem:-$mem_avg})); if [ "$mem_move" -lt 0 ]; then mem_move=$(( -mem_move )); fi
+            cpu_delta=$((cpu_avg - ${last_cpu:-$cpu_avg})); cpu_move=$cpu_delta; if [ "$cpu_move" -lt 0 ]; then cpu_move=$(( -cpu_move )); fi
+            mem_delta=$((mem_avg - ${last_mem:-$mem_avg})); mem_move=$mem_delta; if [ "$mem_move" -lt 0 ]; then mem_move=$(( -mem_move )); fi
             if [ "$keys" != "$last_keys" ] || [ "$now" -ge "$next_status" ] || [ "$cpu_move" -gt 5 ] || [ "$mem_move" -gt 5 ]; then
               mem_used=${mem%% *}
               mem_rest=${mem#* }
               mem_swap=${mem_rest%% *}
-              printf '[pool] %s busy=%s/%s alive=%s/%s load=%s cpu=%s%% mem=%s swap=%s |%b\n' \
+              gray=$'\033[90m'; red=$'\033[31m'; green=$'\033[32m'; off=$'\033[0m'
+              # A metric that just crossed the threshold owns the line: it gets the arrow and the
+              # colour, the rest stay gray; the arrow replaces a space so the columns line up.
+              tok() {
+                if [ "$1" -gt 5 ]; then printf '%s' "${red}↑$2$3${off}"
+                elif [ "$1" -lt -5 ]; then printf '%s' "${green}↓$2$3${off}"
+                else printf '%s' "${gray} $2$3${off}"; fi
+              }
+              printf '[pool] %s busy=%s/%s alive=%s/%s load=%s cpu=%s mem=%s swap=%s |%b\n' \
                 "$(date -d "@$now" +%H:%M:%S 2>/dev/null || date -r "$now" +%H:%M:%S)" \
-                "$busy" "$COUNT" "$alive" "$COUNT" "$(load1)" "$cpu_avg" "$mem_used" "$mem_swap" "$jobs"
+                "$busy" "$COUNT" "$alive" "$COUNT" "${gray}$(load1)${off}" "$(tok "$cpu_delta" "$cpu_avg" '%')" \
+                "$(tok "$mem_delta" "$mem_used" '')" "${gray}${mem_swap}${off}" "$jobs"
               last_keys="$keys"
               last_cpu=$cpu_avg
               last_mem=$mem_avg
