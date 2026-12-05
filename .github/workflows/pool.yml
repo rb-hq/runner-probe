@@ -347,10 +347,9 @@ jobs:
               if [ "$rel" -ge 3600 ]; then rel_pretty="$((rel / 3600))h$((rel % 3600 / 60))m"
               elif [ "$rel" -ge 60 ]; then rel_pretty="$((rel / 60))m"
               else rel_pretty="${rel}s"; fi
-              printf '[pool] %s +%s busy=%s alive=%s load=%s cpu=%s mem=%s |%b\n' \
+              printf '[pool] %s +%s busy=%s load=%s cpu=%s mem=%s |%b\n' \
                 "$(date -d "@$now" +%H:%M 2>/dev/null || date -r "$now" +%H:%M)" "$rel_pretty" \
                 "$(metric "$busy" "$busy/$COUNT" '' "${last_busy:-}")" \
-                "$(metric "$alive" "$alive/$COUNT" '' "${last_alive:-}")" \
                 "$(metric "$load_now" "$load_now" '' "${last_load:-}")" \
                 "$(metric "$cpu_avg" "$cpu_avg" '%' "${last_cpu:-}" "$strong_cpu")" \
                 "$(metric "$mem_used_num" "$mem_field ($mem_now%)" '' "${last_mem_used:-}" "$strong_mem")" \
@@ -359,7 +358,6 @@ jobs:
               last_cpu=$cpu_avg
               last_mem=$mem_avg
               last_busy=$busy
-              last_alive=$alive
               last_load=$load_now
               last_mem_used=$mem_used_num
               next_status=$((now + 60))
