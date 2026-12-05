@@ -144,7 +144,16 @@ jobs:
             # at once (setup-bun does exactly that and fails with ETXTBSY); give each slot its own,
             # and keep it across jobs so tool caches stay warm.
             mkdir -p "$dir/home"
-            ( cd "$dir" && HOME="$dir/home" ./run.sh > _log/runner.log 2>&1 ) &
+            (
+              cd "$dir" || exit
+              # A job inherits this environment, and the path alone would lead it to the controller's
+              # admin token. `exec` makes the recorded pid the runner itself, and the signal trap
+              # forwards TERM into the helper's process group so a stopped pool does not leave the
+              # listener alive to take one more job.
+              unset POOL_ROOT
+              export HOME="$dir/home" RUNNER_MANUALLY_TRAP_SIG=1
+              exec ./run.sh > _log/runner.log 2>&1
+            ) &
             runner=$!
             echo "$runner" > "$POOL_ROOT/runner-${i}.pid"
             # The job's own environment names the run it belongs to; the env is only readable from a
@@ -192,7 +201,7 @@ jobs:
               printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$job_start" "$end" "$repo" "$run" "$wf" "$job" "$ref" >> "$POOL_ROOT/jobs.tsv"
             elif [ -n "$job_start" ]; then
               job=$(bash "$POOL_ROOT/job-name.sh" "$dir")
-              [ -n "$job" ] && printf '%s\t%s\t%s\t\t\t\t%s\t\n' "$i" "$job_start" "$end" "$job" >> "$POOL_ROOT/jobs.tsv"
+              [ -n "$job" ] && printf '%s\t%s\t%s\t-\t-\t-\t%s\t-\n' "$i" "$job_start" "$end" "$job" >> "$POOL_ROOT/jobs.tsv"
             fi
             rm -f "$dir/job-meta" "$POOL_ROOT/slot-${i}.start"
             echo "[slot ${i}] runner exited"
@@ -213,9 +222,12 @@ jobs:
           # two seconds.
           busy_slots=" "
           scan_busy() {
-            # ps prints full argv on both Linux and macOS (`-ww` defeats width truncation); pgrep's
-            # listing shows the process name on Linux, not the command line, so it cannot find slots.
-            busy_slots=" $(ps -ww -A -o args= | sed -n 's/.*eph-r\([0-9][0-9]*\)\/_work\/.*/ \1/p' | tr '\n' ' ') "
+            # ps prints full argv on both Linux and macOS (`-ww` defeats width truncation). The
+            # worker process exists from job assignment to job end and its argv[0] is the absolute
+            # `<slot>/bin/Runner.Worker` path, unlike step processes whose `_work/` paths only
+            # appear while a step is running; pgrep's listing shows the process name on Linux, not
+            # the command line, so it cannot find slots.
+            busy_slots=" $(ps -ww -A -o args= | sed -n 's#.*eph-r\([0-9][0-9]*\)/bin/Runner[.]Worker.*#\1#p' | tr '\n' ' ') "
           }
           slot_busy() { case "$busy_slots" in *" $1 "*) return 0;; esac; return 1; }
           slot_alive() {
@@ -277,6 +289,14 @@ jobs:
                 # Every step writes its own page file, so a new record id is a step starting.
                 # The job-record page mirrors all steps, so it is skipped by the worker's jobId.
                 dir="$HOME/eph-r$i"
+                # A new Worker log means a new job; drop the previous job's caches so a slot that
+                # hands out jobs back to back never shows the old name, steps or jobId.
+                gen=$(ls -t "$dir"/_diag/Worker_*.log 2>/dev/null | head -1)
+                old_gen=""; [ -s "$POOL_ROOT/slot-$i.gen" ] && old_gen=$(<"$POOL_ROOT/slot-$i.gen")
+                if [ -n "$gen" ] && [ "$gen" != "$old_gen" ]; then
+                  rm -f "$POOL_ROOT/slot-$i.name" "$POOL_ROOT/slot-$i.jobid" "$POOL_ROOT/slot-$i.steps"
+                  printf '%s' "$gen" > "$POOL_ROOT/slot-$i.gen"
+                fi
                 if [ ! -s "$POOL_ROOT/slot-$i.jobid" ]; then
                   grep -m1 -ho '"jobId": "[^"]*"' "$dir"/_diag/Worker_*.log 2>/dev/null | head -1 | cut -d'"' -f4 > "$POOL_ROOT/slot-$i.jobid" || true
                 fi
@@ -296,7 +316,7 @@ jobs:
                   printf '\033[%sm[r%s]\033[0m %s: %s (+%s)\n' "$c" "$i" "$short" "$label" "$step_pretty"
                 done
               else
-                rm -f "$POOL_ROOT/slot-$i.start" "$POOL_ROOT/slot-$i.name" "$POOL_ROOT/slot-$i.steps" "$POOL_ROOT/slot-$i.jobid"
+                rm -f "$POOL_ROOT/slot-$i.start" "$POOL_ROOT/slot-$i.name" "$POOL_ROOT/slot-$i.steps" "$POOL_ROOT/slot-$i.jobid" "$POOL_ROOT/slot-$i.gen"
               fi
               if slot_alive "$i"; then alive=$((alive + 1)); fi
               i=$((i + 1))
@@ -387,7 +407,14 @@ jobs:
             i=$((i + 1))
           done
           grace=$((SECONDS + (JOB_TIMEOUT_MINUTES - MAX_MINUTES) * 60))
-          while pgrep -f "[e]ph-r[0-9]+/_work/" >/dev/null; do
+          next_drain=0
+          while :; do
+            scan_busy
+            case "$busy_slots" in *[0-9]*) ;; *) break ;; esac
+            if [ "$SECONDS" -ge "$next_drain" ]; then
+              echo "[pool] draining, busy slots:${busy_slots% }"
+              next_drain=$((SECONDS + 30))
+            fi
             if [ "$SECONDS" -ge "$grace" ]; then
               echo "[pool] gave up waiting for running jobs at the job timeout"
               echo "gave up waiting for running jobs at the job timeout" >> "$POOL_ROOT/warnings.log"
@@ -431,8 +458,10 @@ jobs:
               total=$((total + 1))
               seconds=$((seconds + dur))
               if [ "$dur" -ge 60 ]; then pretty="$((dur / 60))m$((dur % 60))s"; else pretty="${dur}s"; fi
-              if [ -n "$wf" ] && [ -n "$job" ]; then label="${wf} / ${job}"; else label="${job:-$wf}"; fi
-              if [ -n "$run" ]; then runcell="[${run}](https://github.com/${repo}/actions/runs/${run})"; else runcell="-"; fi
+              # `read` collapses runs of tab whitespace, so a row without job-meta writes "-" where
+              # the repo/run/workflow/ref fields would go.
+              if [ -n "$wf" ] && [ "$wf" != "-" ] && [ -n "$job" ]; then label="${wf} / ${job}"; else label="${job:-$wf}"; fi
+              if [ -n "$run" ] && [ "$run" != "-" ]; then runcell="[${run}](https://github.com/${repo}/actions/runs/${run})"; else runcell="-"; fi
               rows="${rows:+$rows$'\n'}| ${slot} | ${label} | ${ref:--} | ${runcell} | ${pretty} |"
             done < "$POOL_ROOT/jobs.tsv"
           fi
