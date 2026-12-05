@@ -290,8 +290,9 @@ jobs:
                 # The job-record page mirrors all steps, so it is skipped by the worker's jobId.
                 dir="$HOME/eph-r$i"
                 # A new Worker log means a new job; drop the previous job's caches so a slot that
-                # hands out jobs back to back never shows the old name, steps or jobId.
-                gen=$(ls -t "$dir"/_diag/Worker_*.log 2>/dev/null | head -1)
+                # hands out jobs back to back never shows the old name, steps or jobId. The glob
+                # stays unexpanded when the worker has not written its log yet.
+                gen=""; for f in "$dir"/_diag/Worker_*.log; do [ -e "$f" ] && gen=$f; done
                 old_gen=""; [ -s "$POOL_ROOT/slot-$i.gen" ] && old_gen=$(<"$POOL_ROOT/slot-$i.gen")
                 if [ -n "$gen" ] && [ "$gen" != "$old_gen" ]; then
                   rm -f "$POOL_ROOT/slot-$i.name" "$POOL_ROOT/slot-$i.jobid" "$POOL_ROOT/slot-$i.steps"
@@ -309,7 +310,7 @@ jobs:
                   case "$seen" in *" $rec "*) continue ;; esac
                   echo "$rec" >> "$POOL_ROOT/slot-$i.steps"
                   seen="$seen $rec "
-                  label=$(grep -m1 '^##\[group\]' "$page" 2>/dev/null | sed 's/^##\[group\]//' | cut -c1-64)
+                  label=$(grep -m1 '^##\[group\]' "$page" 2>/dev/null | sed 's/^##\[group\]//' | cut -c1-64 || true)
                   [ -n "$label" ] || label="step"
                   step_secs=$secs
                   if [ "$step_secs" -ge 60 ]; then step_pretty="$((step_secs / 60))m$((step_secs % 60))s"; else step_pretty="${step_secs}s"; fi
