@@ -244,8 +244,9 @@ jobs:
                 '/page size of/{gsub(/[^0-9]/, "", $0); page=$0} /Pages free/{gsub(/[^0-9]/, "", $0); free=$0} END{printf "%d/%dM -/-M", t - free*page/1048576, t}'
             fi
           }
-          # One status line per interval: new/removed jobs print at once, otherwise a heartbeat a
-          # minute. Job names come from the diag log and are cached per job.
+          # The loop polls every couple of seconds, so a job starting or exiting prints as it
+          # happens; otherwise a heartbeat keeps the elapsed times fresh once a minute. Job names
+          # come from the diag log and are cached per job.
           slot_job() {
             if [ -s "$POOL_ROOT/slot-$1.name" ]; then cat "$POOL_ROOT/slot-$1.name"; return; fi
             name=$(bash "$POOL_ROOT/job-name.sh" "$HOME/eph-r$1")
@@ -303,7 +304,7 @@ jobs:
               echo "every slot died before the pool went idle" >> "$POOL_ROOT/warnings.log"
               exit 1
             fi
-            sleep 30
+            sleep 2
           done
           # Stop spawning, then let busy slots finish their job before the VM is torn down. Idle
           # runners would listen forever, so they are killed outright; their registrations were
