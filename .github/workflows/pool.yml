@@ -221,27 +221,30 @@ jobs:
           load1() {
             if [ -r /proc/loadavg ]; then cut -d' ' -f1 /proc/loadavg; else sysctl -n vm.loadavg | awk '{print $2}'; fi
           }
-          # /proc/stat counters are cumulative, so each print samples them a second apart; macOS has
-          # no /proc and reports per-core percentages instead, which are averaged over the core count.
-          cpu_pct() {
+          # /proc/stat counters are cumulative, so each tick turns the delta since the previous
+          # sample into a percentage; the caller averages a few ticks into a 5-second reading.
+          # macOS has no /proc and reports lifetime per-process percentages, averaged over cores.
+          cpu_tick() {
             if [ -r /proc/stat ]; then
               read -r _ u n s i w irq sirq st _ < /proc/stat
-              t1=$((u + n + s + i + w + irq + sirq + st)); i1=$((i + w))
-              sleep 1
-              read -r _ u n s i w irq sirq st _ < /proc/stat
-              t2=$((u + n + s + i + w + irq + sirq + st)); i2=$((i + w))
-              if [ "$t2" -gt "$t1" ]; then echo $((100 * (t2 - t1 - i2 + i1) / (t2 - t1))); else echo 0; fi
+              t=$((u + n + s + i + w + irq + sirq + st)); id=$((i + w))
+              if [ -n "${cpu_t:-}" ] && [ "$t" -gt "$cpu_t" ]; then
+                echo $((100 * (t - cpu_t - id + cpu_i) / (t - cpu_t)))
+              else
+                echo 0
+              fi
+              cpu_t=$t; cpu_i=$id
             else
               ps -A -o %cpu= | awk -v n="$(sysctl -n hw.ncpu)" '{s += $1} END {printf "%d", s / n}'
             fi
           }
           memstat() {
             if [ -r /proc/meminfo ]; then
-              awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}/SwapTotal/{st=$2}/SwapFree/{sf=$2}END{printf "%d/%dM %d/%dM", (t-a)/1024, t/1024, (st-sf)/1024, st/1024}' /proc/meminfo
+              awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}/SwapTotal/{st=$2}/SwapFree/{sf=$2}END{printf "%d/%dM %d/%dM %d", (t-a)/1024, t/1024, (st-sf)/1024, st/1024, 100*(t-a)/t}' /proc/meminfo
             else
               total=$(( $(sysctl -n hw.memsize) / 1048576 ))
               vm_stat | awk -v t="$total" \
-                '/page size of/{gsub(/[^0-9]/, "", $0); page=$0} /Pages free/{gsub(/[^0-9]/, "", $0); free=$0} END{printf "%d/%dM -/-M", t - free*page/1048576, t}'
+                '/page size of/{gsub(/[^0-9]/, "", $0); page=$0} /Pages free/{gsub(/[^0-9]/, "", $0); free=$0} END{used=t - free*page/1048576; printf "%d/%dM -/-M %d", used, t, 100*used/t}'
             fi
           }
           # The loop polls every couple of seconds, so a job starting or exiting prints as it
@@ -285,12 +288,27 @@ jobs:
               if slot_alive "$i"; then alive=$((alive + 1)); fi
               i=$((i + 1))
             done
-            if [ "$keys" != "$last_keys" ] || [ "$now" -ge "$next_status" ]; then
-              mem=$(memstat)
+            # A three-tick average is the ~5-second reading both the log and the change trigger use,
+            # so a single spiky sample does not print a line on its own.
+            cpu_now=$(cpu_tick)
+            mem=$(memstat)
+            mem_now=${mem##* }
+            cpu_avg=$(( (cpu_now + ${cpu_p1:-$cpu_now} + ${cpu_p2:-$cpu_now}) / 3 ))
+            mem_avg=$(( (mem_now + ${mem_p1:-$mem_now} + ${mem_p2:-$mem_now}) / 3 ))
+            cpu_p2=${cpu_p1:-$cpu_now}; cpu_p1=$cpu_now
+            mem_p2=${mem_p1:-$mem_now}; mem_p1=$mem_now
+            cpu_move=$((cpu_avg - ${last_cpu:-$cpu_avg})); if [ "$cpu_move" -lt 0 ]; then cpu_move=$(( -cpu_move )); fi
+            mem_move=$((mem_avg - ${last_mem:-$mem_avg})); if [ "$mem_move" -lt 0 ]; then mem_move=$(( -mem_move )); fi
+            if [ "$keys" != "$last_keys" ] || [ "$now" -ge "$next_status" ] || [ "$cpu_move" -gt 5 ] || [ "$mem_move" -gt 5 ]; then
+              mem_used=${mem%% *}
+              mem_rest=${mem#* }
+              mem_swap=${mem_rest%% *}
               printf '[pool] %s busy=%s/%s alive=%s/%s load=%s cpu=%s%% mem=%s swap=%s |%b\n' \
                 "$(date -d "@$now" +%H:%M:%S 2>/dev/null || date -r "$now" +%H:%M:%S)" \
-                "$busy" "$COUNT" "$alive" "$COUNT" "$(load1)" "$(cpu_pct)" "${mem%% *}" "${mem#* }" "$jobs"
+                "$busy" "$COUNT" "$alive" "$COUNT" "$(load1)" "$cpu_avg" "$mem_used" "$mem_swap" "$jobs"
               last_keys="$keys"
+              last_cpu=$cpu_avg
+              last_mem=$mem_avg
               next_status=$((now + 60))
             fi
             if [ "$busy" -eq 0 ]; then [ -n "$idle_since" ] || idle_since=$now; else idle_since=""; fi
