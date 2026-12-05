@@ -276,12 +276,14 @@ jobs:
                 busy=$((busy + 1))
                 name=$(slot_job "$i")
                 [ -n "$name" ] || name="job"
+                # jobDisplayName is "<workflow> / <job>"; the status line shows only the job.
+                short=${name##* / }
                 sf="$POOL_ROOT/slot-$i.start"
                 secs=0
                 [ -e "$sf" ] && secs=$((now - $(<"$sf")))
                 if [ "$secs" -ge 60 ]; then pretty="$((secs / 60))m"; else pretty="${secs}s"; fi
                 c=${palette[$(((i - 1) % 12))]}
-                jobs="$jobs \033[${c}mr$i\033[0m:${name} ${pretty}"
+                jobs="$jobs \033[${c}mr$i\033[0m:${short} ${pretty}"
                 keys="$keys r$i:${name}"
                 # Every step writes its own page file, so a new record id is a step starting.
                 # The job-record page mirrors all steps, so it is skipped by the worker's jobId.
@@ -302,7 +304,7 @@ jobs:
                   [ -n "$label" ] || label="step"
                   step_secs=$((now - $(<"$POOL_ROOT/slot-$i.start" 2>/dev/null || echo "$now")))
                   if [ "$step_secs" -ge 60 ]; then step_pretty="$((step_secs / 60))m$((step_secs % 60))s"; else step_pretty="${step_secs}s"; fi
-                  printf '\033[%sm[r%s]\033[0m %s: %s (+%s)\n' "$c" "$i" "$name" "$label" "$step_pretty"
+                  printf '\033[%sm[r%s]\033[0m %s: %s (+%s)\n' "$c" "$i" "$short" "$label" "$step_pretty"
                 done
               else
                 [ -e "$POOL_ROOT/slot-$i.start" ] && rm -f "$POOL_ROOT/slot-$i.start" "$POOL_ROOT/slot-$i.name" "$POOL_ROOT/slot-$i.steps" "$POOL_ROOT/slot-$i.jobid"
