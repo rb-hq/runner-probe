@@ -308,10 +308,12 @@ jobs:
                   rec=${page##*/}; rec=${rec#*_}; rec=${rec%%_*}
                   [ "$rec" = "$jid" ] && continue
                   case "$seen" in *" $rec "*) continue ;; esac
-                  echo "$rec" >> "$POOL_ROOT/slot-$i.steps"
+                  # Runner lines carry a timestamp prefix, and the group line can land a tick after
+                  # the page file appears; leaving the page unseen retries it instead of caching "step".
+                  label=$(grep -m1 -o '##\[group\].*' "$page" 2>/dev/null | sed 's/^##\[group\] *//' | cut -c1-64 || true)
+                  [ -n "$label" ] || continue
+                  printf '%s ' "$rec" >> "$POOL_ROOT/slot-$i.steps"
                   seen="$seen $rec "
-                  label=$(grep -m1 '^##\[group\]' "$page" 2>/dev/null | sed 's/^##\[group\]//' | cut -c1-64 || true)
-                  [ -n "$label" ] || label="step"
                   step_secs=$secs
                   if [ "$step_secs" -ge 60 ]; then step_pretty="$((step_secs / 60))m$((step_secs % 60))s"; else step_pretty="${step_secs}s"; fi
                   printf '\033[%sm[r%s]\033[0m %s: %s (+%s)\n' "$c" "$i" "$short" "$label" "$step_pretty"
