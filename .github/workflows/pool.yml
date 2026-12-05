@@ -258,6 +258,7 @@ jobs:
           }
           # No queue API here: this is a semaphore, so an all-idle pool for idle-minutes means there
           # is nothing left to hand out. That also keeps the pool alive through REST quota exhaustion.
+          pool_start=$(date +%s)
           idle_since=""
           next_status=0
           last_keys=""
@@ -321,24 +322,49 @@ jobs:
             cpu_delta=$((cpu_avg - ${last_cpu:-$cpu_avg})); cpu_move=$cpu_delta; if [ "$cpu_move" -lt 0 ]; then cpu_move=$(( -cpu_move )); fi
             mem_delta=$((mem_avg - ${last_mem:-$mem_avg})); mem_move=$mem_delta; if [ "$mem_move" -lt 0 ]; then mem_move=$(( -mem_move )); fi
             if [ "$keys" != "$last_keys" ] || [ "$now" -ge "$next_status" ] || [ "$cpu_move" -gt 5 ] || [ "$mem_move" -gt 5 ]; then
-              mem_used=${mem%% *}
+              mem_field=${mem%% *}
+              mem_used_num=${mem_field%%/*}
               mem_rest=${mem#* }
-              mem_swap=${mem_rest%% *}
-              gray=$'\033[90m'; red=$'\033[31m'; green=$'\033[32m'; off=$'\033[0m'
-              # A metric that just crossed the threshold owns the line: it gets the arrow and the
-              # colour, the rest stay gray; the arrow replaces a space so the columns line up.
-              tok() {
-                if [ "$1" -gt 5 ]; then printf '%s' "${red}↑$2$3${off}"
-                elif [ "$1" -lt -5 ]; then printf '%s' "${green}↓$2$3${off}"
-                else printf '%s' "${gray} $2$3${off}"; fi
+              swap_field=${mem_rest%% *}
+              swap_used_num=${swap_field%%/*}
+              gray=$'\033[90m'; red=$'\033[31m'; green=$'\033[32m'; bold=$'\033[1m'; off=$'\033[0m'
+              # Every metric carries an arrow when it moved since the last printed line; a metric
+              # that crossed the print threshold is bold. The arrow replaces a space so the columns
+              # stay aligned.
+              metric() { # compare-value display suffix previous strong
+                dir=$(awk -v a="$1" -v b="${4:-$1}" 'BEGIN{ print (a+0 > b+0) ? 1 : (a+0 < b+0 ? -1 : 0) }')
+                case "$dir" in
+                  1) color=$red; arrow="↑";;
+                  -1) color=$green; arrow="↓";;
+                  *) color=$gray; arrow=" ";;
+                esac
+                [ "${5:-}" = strong ] && color="${bold}${color}"
+                printf '%s' "${color}${arrow}$2$3${off}"
               }
-              printf '[pool] %s busy=%s/%s alive=%s/%s load=%s cpu=%s mem=%s swap=%s |%b\n' \
-                "$(date -d "@$now" +%H:%M 2>/dev/null || date -r "$now" +%H:%M)" \
-                "$busy" "$COUNT" "$alive" "$COUNT" "${gray}$(load1)${off}" "$(tok "$cpu_delta" "$cpu_avg" '%')" \
-                "$(tok "$mem_delta" "$mem_used" '')" "${gray}${mem_swap}${off}" "$jobs"
+              load_now=$(load1)
+              strong_cpu=""; [ "$cpu_move" -gt 5 ] && strong_cpu=strong
+              strong_mem=""; [ "$mem_move" -gt 5 ] && strong_mem=strong
+              rel=$((now - pool_start))
+              if [ "$rel" -ge 3600 ]; then rel_pretty="$((rel / 3600))h$((rel % 3600 / 60))m"
+              elif [ "$rel" -ge 60 ]; then rel_pretty="$((rel / 60))m"
+              else rel_pretty="${rel}s"; fi
+              printf '[pool] %s +%s busy=%s alive=%s load=%s cpu=%s mem=%s swap=%s |%b\n' \
+                "$(date -d "@$now" +%H:%M 2>/dev/null || date -r "$now" +%H:%M)" "$rel_pretty" \
+                "$(metric "$busy" "$busy/$COUNT" '' "${last_busy:-}")" \
+                "$(metric "$alive" "$alive/$COUNT" '' "${last_alive:-}")" \
+                "$(metric "$load_now" "$load_now" '' "${last_load:-}")" \
+                "$(metric "$cpu_avg" "$cpu_avg" '%' "${last_cpu:-}" "$strong_cpu")" \
+                "$(metric "$mem_used_num" "$mem_field" '' "${last_mem_used:-}" "$strong_mem")" \
+                "$(metric "$swap_used_num" "$swap_field" '' "${last_swap_used:-}")" \
+                "$jobs"
               last_keys="$keys"
               last_cpu=$cpu_avg
               last_mem=$mem_avg
+              last_busy=$busy
+              last_alive=$alive
+              last_load=$load_now
+              last_mem_used=$mem_used_num
+              last_swap_used=$swap_used_num
               next_status=$((now + 60))
             fi
             if [ "$busy" -eq 0 ]; then [ -n "$idle_since" ] || idle_since=$now; else idle_since=""; fi
