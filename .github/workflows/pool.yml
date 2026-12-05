@@ -221,6 +221,20 @@ jobs:
           load1() {
             if [ -r /proc/loadavg ]; then cut -d' ' -f1 /proc/loadavg; else sysctl -n vm.loadavg | awk '{print $2}'; fi
           }
+          # /proc/stat counters are cumulative, so each print samples them a second apart; macOS has
+          # no /proc and reports per-core percentages instead, which are averaged over the core count.
+          cpu_pct() {
+            if [ -r /proc/stat ]; then
+              read -r _ u n s i w irq sirq st _ < /proc/stat
+              t1=$((u + n + s + i + w + irq + sirq + st)); i1=$((i + w))
+              sleep 1
+              read -r _ u n s i w irq sirq st _ < /proc/stat
+              t2=$((u + n + s + i + w + irq + sirq + st)); i2=$((i + w))
+              if [ "$t2" -gt "$t1" ]; then echo $((100 * (t2 - t1 - i2 + i1) / (t2 - t1))); else echo 0; fi
+            else
+              ps -A -o %cpu= | awk -v n="$(sysctl -n hw.ncpu)" '{s += $1} END {printf "%d", s / n}'
+            fi
+          }
           memstat() {
             if [ -r /proc/meminfo ]; then
               awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}/SwapTotal/{st=$2}/SwapFree/{sf=$2}END{printf "%d/%dM %d/%dM", (t-a)/1024, t/1024, (st-sf)/1024, st/1024}' /proc/meminfo
@@ -272,9 +286,9 @@ jobs:
             done
             if [ "$keys" != "$last_keys" ] || [ "$now" -ge "$next_status" ]; then
               mem=$(memstat)
-              printf '[pool] %s busy=%s/%s alive=%s/%s load=%s mem=%s swap=%s |%b\n' \
+              printf '[pool] %s busy=%s/%s alive=%s/%s load=%s cpu=%s%% mem=%s swap=%s |%b\n' \
                 "$(date -d "@$now" +%H:%M:%S 2>/dev/null || date -r "$now" +%H:%M:%S)" \
-                "$busy" "$COUNT" "$alive" "$COUNT" "$(load1)" "${mem%% *}" "${mem#* }" "$jobs"
+                "$busy" "$COUNT" "$alive" "$COUNT" "$(load1)" "$(cpu_pct)" "${mem%% *}" "${mem#* }" "$jobs"
               last_keys="$keys"
               next_status=$((now + 60))
             fi
