@@ -350,8 +350,7 @@ jobs:
               if [ "$dur" -ge 60 ]; then pretty="$((dur / 60))m$((dur % 60))s"; else pretty="${dur}s"; fi
               if [ -n "$wf" ] && [ -n "$job" ]; then label="${wf} / ${job}"; else label="${job:-$wf}"; fi
               if [ -n "$run" ]; then runcell="[${run}](https://github.com/${repo}/actions/runs/${run})"; else runcell="-"; fi
-              rows="${rows}
-          | ${slot} | ${label} | ${ref:--} | ${runcell} | ${pretty} |"
+              rows="${rows:+$rows$'\n'}| ${slot} | ${label} | ${ref:--} | ${runcell} | ${pretty} |"
             done < "$POOL_ROOT/jobs.tsv"
           fi
           {
