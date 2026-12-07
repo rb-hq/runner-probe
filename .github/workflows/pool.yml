@@ -3,7 +3,8 @@ name: pool
 # Semaphore mode: keep `count` runner slots alive on this VM. Every ephemeral runner takes one job and
 # exits, so each slot immediately registers a fresh one and pulls the next job. Concurrency stays flat
 # instead of decaying like a batch spin; the workflow returns once every slot has sat idle for
-# `idle-minutes` (or hits the cap), so an empty queue does not keep paying for a VM.
+# `idle-minutes`, or stops taking new jobs at `max-minutes` and then drains every job already
+# running before returning, so an empty queue does not keep paying for a VM.
 
 on:
   workflow_dispatch:
@@ -30,15 +31,16 @@ on:
         default: "3"
         type: string
       max-minutes:
-        description: hard cap for the whole pool (10-300)
+        description: stop taking new jobs after this many minutes (10-300)
         required: true
         default: "120"
         type: string
 
 jobs:
   pool:
-    # Must stay equal to JOB_TIMEOUT_MINUTES below; the drain grace is the difference between them.
-    timeout-minutes: 355
+    # Self-hosted jobs may run for five days. Anything shorter would cancel a job this pool is
+    # draining, so the pool never lets GitHub cut a running job before the platform limit does.
+    timeout-minutes: 7200
     runs-on: ${{ inputs.runs-on }}
     env:
       ADMIN_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
@@ -46,7 +48,6 @@ jobs:
       COUNT: ${{ inputs.count }}
       IDLE_MINUTES: ${{ inputs.idle-minutes }}
       MAX_MINUTES: ${{ inputs.max-minutes }}
-      JOB_TIMEOUT_MINUTES: "355"
       ORG: promplate
     steps:
       - name: start the pool
@@ -399,8 +400,11 @@ jobs:
           done
           # Stop spawning, then let busy slots finish their job before the VM is torn down. Idle
           # runners would listen forever, so they are killed outright; their registrations were
-          # removed by cleanup, and the handlers below unregister nothing themselves.
+          # removed by cleanup, and the handlers below unregister nothing themselves. Settle for a
+          # few seconds first so an assignment landing during the scan is not mistaken for idle.
           rm -f "$POOL_ROOT/keep-alive"
+          sleep 5
+          scan_busy
           i=1
           while [ "$i" -le "$COUNT" ]; do
             if ! slot_busy "$i"; then
@@ -409,7 +413,8 @@ jobs:
             fi
             i=$((i + 1))
           done
-          grace=$((SECONDS + (JOB_TIMEOUT_MINUTES - MAX_MINUTES) * 60))
+          # A running job is never cut here: drain until every busy slot has finished, however long
+          # that takes. Only the runner platform's own five-day job limit can end one sooner.
           next_drain=0
           while :; do
             scan_busy
@@ -417,11 +422,6 @@ jobs:
             if [ "$SECONDS" -ge "$next_drain" ]; then
               echo "[pool] draining, busy slots:${busy_slots% }"
               next_drain=$((SECONDS + 30))
-            fi
-            if [ "$SECONDS" -ge "$grace" ]; then
-              echo "[pool] gave up waiting for running jobs at the job timeout"
-              echo "gave up waiting for running jobs at the job timeout" >> "$POOL_ROOT/warnings.log"
-              break
             fi
             sleep 10
           done
