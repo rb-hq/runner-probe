@@ -157,6 +157,9 @@ jobs:
             ) &
             runner=$!
             echo "$runner" > "$POOL_ROOT/runner-${i}.pid"
+            # Registration takes long enough for the pool to stop meanwhile. A runner started
+            # after keep-alive disappeared would listen for a job the cap already forbade.
+            if [ ! -e "$POOL_ROOT/keep-alive" ]; then kill "$runner" 2>/dev/null || true; fi
             # The job's own environment names the run it belongs to; the env is only readable from a
             # live worker process, so snapshot it once the worker appears and keep it for the summary.
             job_start=""
@@ -423,6 +426,17 @@ jobs:
               echo "[pool] draining, busy slots:${busy_slots% }"
               next_drain=$((SECONDS + 30))
             fi
+            # An idle slot may still have a runner listening, either because the first stop pass
+            # missed it or because it registered while the cap was being applied. It would accept a
+            # job the cap forbade, so keep stopping idle slots for as long as the drain runs.
+            i=1
+            while [ "$i" -le "$COUNT" ]; do
+              if ! slot_busy "$i"; then
+                [ -e "$POOL_ROOT/runner-$i.pid" ] && kill "$(<"$POOL_ROOT/runner-$i.pid")" 2>/dev/null || true
+                [ -e "$POOL_ROOT/slot-$i.pid" ] && kill "$(<"$POOL_ROOT/slot-$i.pid")" 2>/dev/null || true
+              fi
+              i=$((i + 1))
+            done
             sleep 10
           done
           echo "[pool] stopped"
