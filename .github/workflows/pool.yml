@@ -7,17 +7,19 @@ name: pool
 # running before returning, so an empty queue does not keep paying for a VM.
 
 on:
+  schedule:
+    - cron: '0 * * * *'
   workflow_dispatch:
     inputs:
       count:
         description: concurrent runner slots kept alive (1-20)
         required: true
-        default: "20"
+        default: "5"
         type: string
       runs-on:
         description: runner image
         required: true
-        default: ubuntu-26.04
+        default: ubuntu-26.04-arm
         type: choice
         options:
           - ubuntu-26.04
@@ -41,13 +43,13 @@ jobs:
     # Self-hosted jobs may run for five days. Anything shorter would cancel a job this pool is
     # draining, so the pool never lets GitHub cut a running job before the platform limit does.
     timeout-minutes: 7200
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on || 'ubuntu-26.04-arm' }}
     env:
       ADMIN_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
       GH_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
-      COUNT: ${{ inputs.count }}
-      IDLE_MINUTES: ${{ inputs.idle-minutes }}
-      MAX_MINUTES: ${{ inputs.max-minutes }}
+      COUNT: ${{ inputs.count || '5' }}
+      IDLE_MINUTES: ${{ inputs.idle-minutes || '3' }}
+      MAX_MINUTES: ${{ inputs.max-minutes || '120' }}
       ORG: promplate
     steps:
       - name: start the pool
