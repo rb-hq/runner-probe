@@ -26,7 +26,7 @@ jobs:
             x86_64) triple=x86_64-unknown-linux-gnu ;;
             aarch64|arm64) triple=aarch64-unknown-linux-gnu ;;
           esac
-          curl -fsSL --max-time 120 -o /tmp/uv.tgz "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-${triple}.tar.gz"
+          curl -fsSL --max-time 120 -o /tmp/uv.tgz "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-${triple}.tar.gz"
           sudo mkdir -p /usr/local/bin
           sudo tar xzf /tmp/uv.tgz -C /usr/local/bin --strip-components=1
           file /usr/local/bin/uvx /usr/local/bin/uv || true

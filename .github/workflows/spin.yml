@@ -91,7 +91,7 @@ jobs:
               osx-arm64) uv_triple=aarch64-apple-darwin ;;
             esac
             echo "installing uv ${uv_triple}"
-            if curl -fsSL --connect-timeout 10 --max-time 120 -o "$SPIN_ROOT/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-${uv_triple}.tar.gz"; then
+            if curl -fsSL --connect-timeout 10 --max-time 120 -o "$SPIN_ROOT/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-${uv_triple}.tar.gz"; then
               sudo mkdir -p /usr/local/bin
               sudo tar xzf "$SPIN_ROOT/uv.tar.gz" -C /usr/local/bin --strip-components=1
               echo "uv installed"
@@ -99,7 +99,7 @@ jobs:
               echo "uv download failed; jobs that need uvx may fail"
             fi
           fi
-          ver=2.338.2
+          ver=2.339.1
           echo "downloading actions runner ${pkg}"
           curl -fsSL --connect-timeout 10 --max-time 180 -o "$SPIN_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v${ver}/actions-runner-${pkg}-${ver}.tar.gz"
           # System packages install once; racing a copy per runner only fights over the dpkg lock.

@@ -98,7 +98,7 @@ jobs:
           # timeout and has hung here, so fetch the pinned release tarball before any job starts.
           if ! command -v uvx >/dev/null 2>&1; then
             echo "installing uv ${uv_triple}"
-            if curl -fsSL --connect-timeout 10 --max-time 120 -o "$POOL_ROOT/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/0.13.12/uv-${uv_triple}.tar.gz"; then
+            if curl -fsSL --connect-timeout 10 --max-time 120 -o "$POOL_ROOT/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-${uv_triple}.tar.gz"; then
               sudo mkdir -p /usr/local/bin
               sudo tar xzf "$POOL_ROOT/uv.tar.gz" -C /usr/local/bin --strip-components=1
               echo "uv installed"
@@ -107,7 +107,7 @@ jobs:
             fi
           fi
           echo "downloading actions runner ${pkg}"
-          curl -fsSL --connect-timeout 10 --max-time 180 -o "$POOL_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-${pkg}-2.338.2.tar.gz"
+          curl -fsSL --connect-timeout 10 --max-time 180 -o "$POOL_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-${pkg}-2.339.1.tar.gz"
           # System packages install once; racing a copy per slot only fights over the dpkg lock.
           mkdir -p "$POOL_ROOT/base"
           tar xzf "$POOL_ROOT/runner.tar.gz" -C "$POOL_ROOT/base"
