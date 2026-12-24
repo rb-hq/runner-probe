@@ -9,7 +9,7 @@ runs:
         set -euo pipefail
         UV_VERSION=0.14.0
         BUN_VERSION=1.5.0
-        DENO_VERSION=2.9.9
+        DENO_VERSION=2.9.10
         RUST_VERSION=1.100.1
 
         tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/shared-toolchains.XXXXXX")"
