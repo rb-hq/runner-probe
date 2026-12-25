@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Scope downloads to a repository and a main push or one PR. Slots still share a user
+# Scope downloads to a repository and either main or same-repository PRs. Slots still share a user
 # and must trust one another. A failed or skipped hook leaves job-local defaults.
 python3 -I - <<'PY' || echo "::warning::Could not prepare shared package caches"
-import fcntl
+import json
 import os
 import re
-import shutil
 from pathlib import Path
 
 env = os.environ
@@ -18,31 +17,19 @@ pr = re.fullmatch("refs/pull/([0-9]+)/merge", ref)
 if event == "push" and ref == "refs/heads/main":
     scope = "main"
 elif event == "pull_request" and pr:
-    scope = f"pr-{pr[1]}"
+    try:
+        with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as payload:
+            pull = json.load(payload)["pull_request"]
+        if str(pull["number"]) != pr[1] or str(pull["head"]["repo"]["id"]) != repo:
+            raise SystemExit
+    except (KeyError, OSError, TypeError, ValueError):
+        raise SystemExit
+    scope = "pr"
 else:
     raise SystemExit
 
-base = Path(tools) / "packages"
-root = base / repo / scope
+root = Path(tools) / "packages" / repo / scope
 home = Path.home()
-root.parent.mkdir(parents=True, exist_ok=True)
-if scope != "main":
-    # Keep the last PR per slot. Retire a directory only after its last user moves on.
-    # Rename under the lock so a returning PR can start fresh while the old tree is removed.
-    retired = None
-    with (base / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        root.mkdir(exist_ok=True)
-        marker = ".slot-" + home.name
-        (root / marker).touch()
-        for old in base.glob(f"[0-9]*/pr-*/{marker}"):
-            if old.parent == root:
-                continue
-            old.unlink()
-            if not any(old.parent.glob(".slot-*")):
-                retired = old.parent.rename(base / f".retired-{os.getpid()}")
-    if retired:
-        shutil.rmtree(retired, ignore_errors=True)
 
 # Deno also keeps application data and history. Share just npm downloads.
 for name in ("uv", "bun", "deno/npm"):
