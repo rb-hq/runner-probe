@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+if [[ ${GITHUB_JOB:-} == agent ]]; then bash "$HOME/.git-template.sh" restore || echo "::warning::Could not seed checkout"; fi
+
 # Scope downloads to a repository and either main or same-repository PRs. Slots still share a user
 # and must trust one another. A failed or skipped hook leaves job-local defaults.
 python3 -I - <<'PY' || echo "::warning::Could not prepare shared package caches"
