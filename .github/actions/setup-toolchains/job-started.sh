@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# The slot can wait for the listener directly. Record even short jobs before any checkout or cache work.
+if [[ -d "$HOME/work" && -n ${GITHUB_REPOSITORY:-} && -n ${GITHUB_RUN_ID:-} ]]; then
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "${GITHUB_WORKFLOW:--}" "${GITHUB_JOB:--}" "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:--}}" \
+    > "$HOME/work/.pool-job" || echo "::warning::Could not record pool job"
+fi
+
 if [[ ${GITHUB_JOB:-} == agent ]]; then bash "$HOME/.git-template.sh" restore || echo "::warning::Could not seed checkout"; fi
 
 # Scope downloads to a repository and either main or same-repository PRs. Slots still share a user
