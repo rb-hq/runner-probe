@@ -151,52 +151,23 @@ jobs:
             # Registration takes long enough for the pool to stop meanwhile. A runner started
             # after keep-alive disappeared would listen for a job the cap already forbade.
             if [ ! -e "$POOL_ROOT/keep-alive" ]; then kill "$runner" 2>/dev/null || true; fi
-            # The job's own environment names the run it belongs to; the env is only readable from a
-            # live worker process, so snapshot it once the worker appears and keep it for the summary.
-            job_start=""
-            while kill -0 "$runner" 2>/dev/null; do
-              if [ -z "$job_start" ]; then
-                if [ -d /proc ]; then
-                  pid=$(pgrep -f "[r]unner-${i}/work/" 2>/dev/null | head -1)
-                  if [ -n "$pid" ]; then job_start=$(date +%s); fi
-                else
-                  # macOS has no /proc and ps hides other processes' environments; the worker log's
-                  # mtime marks the job start and the runner's own log names the job.
-                  f=$(ls -t "$dir"/_diag/Worker_*.log 2>/dev/null | head -1)
-                  if [ -n "$f" ]; then job_start=$(date -r "$f" +%s); fi
-                fi
-                [ -n "$job_start" ] && echo "$job_start" > "$POOL_ROOT/slot-${i}.start"
-              fi
-              if [ -d /proc ] && [ ! -s "$dir/job-meta" ] && [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then
-                repo="" run="" wf="" job="" ref=""
-                while IFS='=' read -r k v; do
-                  case "$k" in
-                    GITHUB_REPOSITORY) repo=$v ;;
-                    GITHUB_RUN_ID) run=$v ;;
-                    GITHUB_WORKFLOW) wf=$v ;;
-                    GITHUB_JOB) job=$v ;;
-                    GITHUB_HEAD_REF) ref=$v ;;
-                    GITHUB_REF_NAME) [ -n "$ref" ] || ref=$v ;;
-                  esac
-                done < <(tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ")
-                # The runner can hand the worker the slot's inherited environment; a row naming this
-                # very pool run is that leak, not a job this slot executed.
-                if [ -n "$repo" ] && [ -n "$run" ] && [ "$run" != "$GITHUB_RUN_ID" ]; then
-                  printf '%s\t%s\t%s\t%s\t%s\n' "$repo" "$run" "$wf" "$job" "$ref" > "$dir/job-meta"
-                fi
-              fi
-              sleep 3
-            done
+            # The start hook records the job in this generation's work tree on both Linux and macOS.
             wait "$runner" || true
             end=$(date +%s)
-            if [ -s "$dir/job-meta" ]; then
-              IFS=$'\t' read -r repo run wf job ref < "$dir/job-meta"
+            meta="$home/work/.pool-job"
+            if [[ -f $meta && ! -L $meta ]] && IFS=$'\t' read -r job_start repo run wf job ref < "$meta" &&
+                [[ $job_start =~ ^[1-9][0-9]{0,10}$ && $run =~ ^[0-9]+$ && $run != "$GITHUB_RUN_ID" && -n $repo ]]; then
               printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$job_start" "$end" "$repo" "$run" "$wf" "$job" "$ref" >> "$POOL_ROOT/jobs.tsv"
-            elif [ -n "$job_start" ]; then
+            else
+              # A worker can fail before its start hook runs.
               job=$(bash "$POOL_ROOT/job-name.sh" "$dir")
-              [ -n "$job" ] && printf '%s\t%s\t%s\t-\t-\t-\t%s\t-\n' "$i" "$job_start" "$end" "$job" >> "$POOL_ROOT/jobs.tsv"
+              for log in "$dir"/_diag/Worker_*.log; do
+                [[ -n $job && -f $log ]] || break
+                job_start=$(stat -c %Y "$log" 2>/dev/null || stat -f %m "$log") || break
+                printf '%s\t%s\t%s\t-\t-\t-\t%s\t-\n' "$i" "$job_start" "$end" "$job" >> "$POOL_ROOT/jobs.tsv"
+                break
+              done
             fi
-            rm -f "$dir/job-meta" "$POOL_ROOT/slot-${i}.start"
             echo "[slot ${i}] runner exited"
           done
           SLOT
@@ -279,9 +250,11 @@ jobs:
                 [ -n "$name" ] || name="job"
                 # jobDisplayName is "<workflow> / <job>"; the status line shows only the job.
                 short=${name##* / }
-                sf="$POOL_ROOT/slot-$i.start"
+                sf="${HOME%/*}/runner-$i/work/.pool-job"
                 secs=0
-                [ -e "$sf" ] && secs=$((now - $(<"$sf")))
+                if [[ -f $sf && ! -L $sf ]] && IFS=$'\t' read -r start _ < "$sf" && [[ $start =~ ^[1-9][0-9]{0,10}$ ]]; then
+                  secs=$((now - start))
+                fi
                 if [ "$secs" -ge 60 ]; then pretty="$((secs / 60))m"; else pretty="${secs}s"; fi
                 c=${palette[$(((i - 1) % 12))]}
                 jobs="$jobs \033[${c}mr$i\033[0m:${short} ${pretty}"
@@ -319,7 +292,7 @@ jobs:
                   printf '\033[%sm[r%s]\033[0m %s: %s (+%s)\n' "$c" "$i" "$short" "$label" "$step_pretty"
                 done
               else
-                rm -f "$POOL_ROOT/slot-$i.start" "$POOL_ROOT/slot-$i.name" "$POOL_ROOT/slot-$i.steps" "$POOL_ROOT/slot-$i.jobid" "$POOL_ROOT/slot-$i.gen"
+                rm -f "$POOL_ROOT/slot-$i.name" "$POOL_ROOT/slot-$i.steps" "$POOL_ROOT/slot-$i.jobid" "$POOL_ROOT/slot-$i.gen"
               fi
               if slot_alive "$i"; then alive=$((alive + 1)); fi
               i=$((i + 1))
