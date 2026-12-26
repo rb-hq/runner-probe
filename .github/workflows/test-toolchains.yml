@@ -21,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-toolchains
       - name: Check independent installs and scoped downloads without registering runners
@@ -43,3 +44,26 @@ jobs:
           test -f "$dir.complete"
           "$dir/deno" --version
           bash .github/actions/setup-toolchains/test-cache.sh
+          bash .github/actions/setup-toolchains/test-git-template.sh
+      - name: Seed an empty workspace across runner slots
+        shell: bash
+        run: |
+          export RUNNER_TOOL_CACHE="$RUNNER_TEMP/test-tools" GITHUB_JOB=agent GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main
+          export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/agent.yml@$GITHUB_REF"
+          GITHUB_SHA=$(git rev-parse origin/main)
+          bash -e "${HOME%/*}/runner-1/.git-template.sh"
+          mkdir warm
+          export HOME="${HOME%/*}/runner-2" GITHUB_WORKSPACE="$PWD/warm"
+          bash -e "$HOME/.job-started.sh"
+          test "$(git -C warm rev-parse origin/main)" = "$GITHUB_SHA"
+          touch warm/.git/seeded
+      - uses: actions/checkout@v7
+        with:
+          path: warm
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checkout reused the seed and switched to the PR
+        run: |
+          test -f warm/.git/seeded
+          test "$(git -C warm rev-parse HEAD)" = "$GITHUB_SHA"

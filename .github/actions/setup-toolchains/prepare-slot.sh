@@ -8,6 +8,7 @@ sudo mkdir -m 700 "$home"
 sudo chown "$(id -u):$(id -g)" "$home"
 mkdir "$dir" "$dir/_log" "$home/.bun" "$home/.bun/bin"
 install -m 755 "$(dirname "$0")/job-started.sh" "$home/.job-started.sh"
+install -m 755 "$(dirname "$0")/git-template.sh" "$home/.git-template.sh"
 
 # setup-bun looks here and may replace the binary. Never hardlink mutable files between slots.
 if [[ "$(uname -s)" == Darwin ]]; then

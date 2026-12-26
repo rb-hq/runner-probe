@@ -143,6 +143,7 @@ jobs:
               export UV_CACHE_DIR="$home/work/_cache/uv" BUN_INSTALL_CACHE_DIR="$home/work/_cache/bun"
               export DENO_DIR="$home/work/_cache/deno"
               export ACTIONS_RUNNER_HOOK_JOB_STARTED="$home/.job-started.sh"
+              export ACTIONS_RUNNER_HOOK_JOB_COMPLETED="$home/.git-template.sh"
               exec ./run.sh > _log/runner.log 2>&1
             ) &
             runner=$!
