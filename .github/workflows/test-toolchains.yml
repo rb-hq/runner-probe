@@ -24,10 +24,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-toolchains
-      - name: Check the system decoder used by visual jobs
+      - name: Check the system decoders used by visual jobs
         if: runner.os == 'Linux'
         run: |
           /usr/bin/ffprobe -version
+          /usr/bin/dwebp -version
           options=$(/usr/bin/ffmpeg -hide_banner -h full 2>&1)
           formats=$(/usr/bin/ffmpeg -hide_banner -formats)
           [[ "$options" == *-max_pixels* && "$formats" == *webp_pipe* && "$formats" == *matroska,webm* ]]
