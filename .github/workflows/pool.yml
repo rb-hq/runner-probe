@@ -57,8 +57,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-toolchains
-        with:
-          slots: ${{ env.COUNT }}
       - name: start the pool
         env:
           ADMIN_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
@@ -73,16 +71,13 @@ jobs:
             echo "$1 must be an integer $3-$4" >&2
             exit 1
           }
+          need count "$COUNT" 1 20
           need idle-minutes "$IDLE_MINUTES" 1 60
           need max-minutes "$MAX_MINUTES" 10 300
           # Jobs must not inherit these: GH_TOKEN in the environment overrides the App token the review
           # action writes into GH_CONFIG_DIR, and the runners' jobs would then fail with HTTP 403.
           admin="$ADMIN_TOKEN"
           unset ADMIN_TOKEN GH_TOKEN
-          POOL_ROOT="$RUNNER_TEMP/pool"
-          export POOL_ROOT
-          echo "POOL_ROOT=$POOL_ROOT" >> "$GITHUB_ENV"
-          mkdir -p "$POOL_ROOT"
           touch "$POOL_ROOT/keep-alive"
           # The runner names its job in the diag log; both the slot loop and the status line read it
           # through this one script so the two never disagree about the format.
@@ -92,6 +87,8 @@ jobs:
           [ -n "$f" ] || exit 0
           grep -ho '"jobDisplayName": "[^"]*"' "$f" 2>/dev/null | tail -1 | cut -d'"' -f4
           JOBNAME
+          # System packages install once; racing a copy per slot only fights over the dpkg lock.
+          (cd "$POOL_ROOT/base" && { [ ! -f ./bin/installdependencies.sh ] || ./bin/installdependencies.sh >/dev/null 2>&1; }) || true
           cat > "$POOL_ROOT/slot.sh" <<'SLOT'
           #!/bin/bash
           set -uo pipefail
@@ -158,6 +155,14 @@ jobs:
             echo "[slot ${i}] runner exited"
           done
           SLOT
+          # Copy after toolchain setup so the slots don't compete with apt and rustup for disk I/O.
+          pids=()
+          for ((i=1; i<=COUNT; i++)); do
+            bash .github/actions/setup-toolchains/prepare-slot.sh "$i" &
+            pids+=($!)
+          done
+          for pid in "${pids[@]}"; do wait "$pid"; done
+          rm -rf "$POOL_ROOT/base"
           # Pass the credential once per controller without a persistent file or command argument.
           for ((i=1; i<=COUNT; i++)); do
             nohup bash "$POOL_ROOT/slot.sh" "$i" 3<<<"$admin" > "$POOL_ROOT/slot-${i}.log" 2>&1 &

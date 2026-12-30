@@ -1,19 +1,12 @@
 name: Set up shared toolchains
-description: Prepare independent Actions runners alongside shared toolchains
-inputs:
-  slots:
-    description: Number of runner installations to prepare
-    required: true
+description: Prepare the Actions runner alongside shared toolchains
 runs:
   using: composite
   steps:
     - name: Install toolchains
       shell: bash
-      env:
-        COUNT: ${{ inputs.slots }}
       run: |
         set -euo pipefail
-        [[ "$COUNT" =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "count must be an integer 1-20" >&2; exit 1; }
         RUNNER_VERSION=2.339.1
         UV_VERSION=0.14.0
         BUN_VERSION=1.5.0
@@ -137,40 +130,29 @@ runs:
           fi
         }
 
+        pool="$RUNNER_TEMP/pool"
         install_runner() {
           echo "downloading actions runner ${runner_pkg}"
           curl -fsSL --connect-timeout 10 --max-time 180 -o "$tmp/runner.tar.gz" \
             "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-${runner_pkg}-${RUNNER_VERSION}.tar.gz"
-          mkdir "$tmp/base"
-          tar xzf "$tmp/runner.tar.gz" -C "$tmp/base"
+          mkdir -p "$pool/base"
+          tar xzf "$tmp/runner.tar.gz" -C "$pool/base"
         }
 
+        # Run independent downloads in parallel and keep their logs separate.
         tools=(uv bun deno rust visual_tools runner)
-        slot_deps=()
         pids=()
         for tool in "${tools[@]}"; do
           timed "$tool" "install_${tool}" >"$tmp/${tool}.log" 2>&1 &
-          case "$tool" in
-            bun|runner) slot_deps+=($!) ;;
-            *) pids+=($!) ;;
-          esac
+          pids+=($!)
         done
-        # Only the runner tree and Bun are copied. Keep the other installs running during the copies.
         status=0
-        for pid in "${slot_deps[@]}"; do wait "$pid" || status=1; done
-        if [ "$status" -eq 0 ]; then
-          for ((i=1; i<=COUNT; i++)); do
-            POOL_ROOT="$tmp" timed "slot $i" bash "$GITHUB_ACTION_PATH/prepare-slot.sh" "$i" &
-            pids+=($!)
-          done
-        fi
         for pid in "${pids[@]}"; do wait "$pid" || status=1; done
         for tool in "${tools[@]}"; do cat "$tmp/${tool}.log"; done
         [ "$status" -eq 0 ]
-        # System packages install once, after the visual tools release the apt lock.
-        (cd "$tmp/base" && { [ ! -f ./bin/installdependencies.sh ] || ./bin/installdependencies.sh >/dev/null 2>&1; }) || true
 
         {
+          echo "POOL_ROOT=$pool"
           echo "RUSTUP_HOME=/usr/local/rustup"
           echo "CARGO_HOME=/usr/local/cargo"
         } >> "$GITHUB_ENV"

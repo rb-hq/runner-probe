@@ -24,8 +24,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-toolchains
-        with:
-          slots: 2
       - name: Check the system decoders used by visual jobs
         if: runner.os == 'Linux'
         run: |
@@ -44,6 +42,7 @@ jobs:
             rustup target list --installed | grep -Fx x86_64-unknown-linux-musl
           fi
           for i in 1 2; do
+            bash .github/actions/setup-toolchains/prepare-slot.sh "$i"
             test -x "$HOME/eph-r$i/bin/Runner.Listener"
             test -x "$HOME/eph-r$i/config.sh"
             bun="${HOME%/*}/runner-$i/.bun/bin/bun"
