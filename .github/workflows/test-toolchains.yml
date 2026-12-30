@@ -27,6 +27,10 @@ jobs:
       - name: Check the system decoders used by visual jobs
         if: runner.os == 'Linux'
         run: |
+          # Wait for the host installer just as a Platform job would.
+          exec 9</var/lib/apt
+          /usr/bin/flock -w 90 9
+          cat "$POOL_ROOT/visual-tools.log"
           /usr/bin/ffprobe -version
           /usr/bin/dwebp -version
           options=$(/usr/bin/ffmpeg -hide_banner -h full 2>&1)

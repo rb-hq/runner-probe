@@ -116,7 +116,7 @@ runs:
           fi
         }
 
-        # Install once before slots can race for the apt lock. Visual jobs can retry on a mirror failure.
+        # Visual jobs can retry on a mirror failure.
         install_visual_tools() {
           if [[ "$RUNNER_OS" != Linux || ( -x /usr/bin/ffmpeg && -x /usr/bin/ffprobe && -x /usr/bin/dwebp ) ]]; then return 0; fi
           echo "installing ffmpeg and webp"
@@ -140,7 +140,21 @@ runs:
         }
 
         # Run independent downloads in parallel and keep their logs separate.
-        tools=(uv bun deno rust visual_tools runner)
+        tools=(uv bun deno rust runner)
+        if [[ "$RUNNER_OS" == Linux && -x /usr/bin/flock && -r /var/lib/apt ]]; then
+          mkdir -p "$pool"
+          # Take Platform's apt lock before any slot can start. Only the background installer
+          # keeps the descriptor after this block, and its log outlives the setup step.
+          {
+            if /usr/bin/flock -n 9; then
+              (trap '' HUP; timed visual_tools install_visual_tools) </dev/null >"$pool/visual-tools.log" 2>&1 &
+            else
+              echo "::warning::The apt lock is busy. Visual jobs will install ffmpeg and webp."
+            fi
+          } 9</var/lib/apt
+        else
+          tools+=(visual_tools)
+        fi
         pids=()
         for tool in "${tools[@]}"; do
           timed "$tool" "install_${tool}" >"$tmp/${tool}.log" 2>&1 &
