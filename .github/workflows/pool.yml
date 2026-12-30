@@ -52,7 +52,6 @@ jobs:
       IDLE_MINUTES: ${{ inputs.idle-minutes || '3' }}
       MAX_MINUTES: ${{ inputs.max-minutes || '120' }}
       ORG: promplate
-      RUNNER_VERSION: "2.339.1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -79,17 +78,6 @@ jobs:
           # action writes into GH_CONFIG_DIR, and the runners' jobs would then fail with HTTP 403.
           admin="$ADMIN_TOKEN"
           unset ADMIN_TOKEN GH_TOKEN
-          case "$(uname -s)/$(uname -m)" in
-            Linux/x86_64) pkg=linux-x64 ;;
-            Linux/aarch64|Linux/arm64) pkg=linux-arm64 ;;
-            Darwin/x86_64) pkg=osx-x64 ;;
-            Darwin/arm64) pkg=osx-arm64 ;;
-            *) echo "unsupported platform $(uname -s)/$(uname -m)" >&2; exit 1 ;;
-          esac
-          POOL_ROOT="$RUNNER_TEMP/pool"
-          export POOL_ROOT
-          echo "POOL_ROOT=$POOL_ROOT" >> "$GITHUB_ENV"
-          mkdir -p "$POOL_ROOT"
           touch "$POOL_ROOT/keep-alive"
           # The runner names its job in the diag log; both the slot loop and the status line read it
           # through this one script so the two never disagree about the format.
@@ -99,11 +87,7 @@ jobs:
           [ -n "$f" ] || exit 0
           grep -ho '"jobDisplayName": "[^"]*"' "$f" 2>/dev/null | tail -1 | cut -d'"' -f4
           JOBNAME
-          echo "downloading actions runner ${pkg}"
-          curl -fsSL --connect-timeout 10 --max-time 180 -o "$POOL_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-${pkg}-${RUNNER_VERSION}.tar.gz"
           # System packages install once; racing a copy per slot only fights over the dpkg lock.
-          mkdir -p "$POOL_ROOT/base"
-          tar xzf "$POOL_ROOT/runner.tar.gz" -C "$POOL_ROOT/base"
           (cd "$POOL_ROOT/base" && { [ ! -f ./bin/installdependencies.sh ] || ./bin/installdependencies.sh >/dev/null 2>&1; }) || true
           cat > "$POOL_ROOT/slot.sh" <<'SLOT'
           #!/bin/bash
@@ -171,14 +155,14 @@ jobs:
             echo "[slot ${i}] runner exited"
           done
           SLOT
-          # Decompress once. Publish independent copies before accepting any jobs.
+          # Copy after toolchain setup so the slots don't compete with apt and rustup for disk I/O.
           pids=()
           for ((i=1; i<=COUNT; i++)); do
             bash .github/actions/setup-toolchains/prepare-slot.sh "$i" &
             pids+=($!)
           done
           for pid in "${pids[@]}"; do wait "$pid"; done
-          rm -rf "$POOL_ROOT/base" "$POOL_ROOT/runner.tar.gz"
+          rm -rf "$POOL_ROOT/base"
           # Pass the credential once per controller without a persistent file or command argument.
           for ((i=1; i<=COUNT; i++)); do
             nohup bash "$POOL_ROOT/slot.sh" "$i" 3<<<"$admin" > "$POOL_ROOT/slot-${i}.log" 2>&1 &

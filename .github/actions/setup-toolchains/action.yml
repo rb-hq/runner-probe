@@ -1,5 +1,5 @@
 name: Set up shared toolchains
-description: Preinstall uv, Bun, Deno, rustup and Cargo on all hosts, plus ffmpeg and webp on Ubuntu
+description: Prepare the Actions runner alongside shared toolchains
 runs:
   using: composite
   steps:
@@ -7,6 +7,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        RUNNER_VERSION=2.339.1
         UV_VERSION=0.14.0
         BUN_VERSION=1.5.0
         DENO_VERSION=2.9.10
@@ -17,6 +18,7 @@ runs:
 
         case "$(uname -s)/$(uname -m)" in
           Linux/x86_64)
+            runner_pkg=linux-x64
             uv_triple=x86_64-unknown-linux-gnu
             bun_asset=bun-linux-x64
             deno_asset=deno-x86_64-unknown-linux-gnu
@@ -24,6 +26,7 @@ runs:
             rust_musl_target=x86_64-unknown-linux-musl
             ;;
           Linux/aarch64|Linux/arm64)
+            runner_pkg=linux-arm64
             uv_triple=aarch64-unknown-linux-gnu
             bun_asset=bun-linux-aarch64
             deno_asset=deno-aarch64-unknown-linux-gnu
@@ -31,6 +34,7 @@ runs:
             rust_musl_target=''
             ;;
           Darwin/x86_64)
+            runner_pkg=osx-x64
             uv_triple=x86_64-apple-darwin
             bun_asset=bun-darwin-x64
             deno_asset=deno-x86_64-apple-darwin
@@ -38,6 +42,7 @@ runs:
             rust_musl_target=''
             ;;
           Darwin/arm64)
+            runner_pkg=osx-arm64
             uv_triple=aarch64-apple-darwin
             bun_asset=bun-darwin-aarch64
             deno_asset=deno-aarch64-apple-darwin
@@ -118,15 +123,24 @@ runs:
           # Bound mirror waits without interrupting dpkg while it writes the system database.
           local apt=(apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=15)
           local packages=(install -y --no-install-recommends ffmpeg webp)
-          if ! timed "apt update" sudo -n timeout -k 5s 15s "${apt[@]}" update -qq ||
+          if ! timed "apt update" sudo -n timeout -k 5s 30s "${apt[@]}" update -qq ||
              ! timed "apt download" sudo -n timeout -k 5s 30s "${apt[@]}" --download-only "${packages[@]}" >/dev/null ||
              ! timed "apt install" sudo -n env DEBIAN_FRONTEND=noninteractive "${apt[@]}" --no-download "${packages[@]}" >/dev/null; then
             echo "::warning::Could not preinstall ffmpeg and webp. Visual jobs will retry."
           fi
         }
 
+        pool="$RUNNER_TEMP/pool"
+        install_runner() {
+          echo "downloading actions runner ${runner_pkg}"
+          curl -fsSL --connect-timeout 10 --max-time 180 -o "$tmp/runner.tar.gz" \
+            "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-${runner_pkg}-${RUNNER_VERSION}.tar.gz"
+          mkdir -p "$pool/base"
+          tar xzf "$tmp/runner.tar.gz" -C "$pool/base"
+        }
+
         # Run independent downloads in parallel and keep their logs separate.
-        tools=(uv bun deno rust visual_tools)
+        tools=(uv bun deno rust visual_tools runner)
         pids=()
         for tool in "${tools[@]}"; do
           timed "$tool" "install_${tool}" >"$tmp/${tool}.log" 2>&1 &
@@ -138,6 +152,7 @@ runs:
         [ "$status" -eq 0 ]
 
         {
+          echo "POOL_ROOT=$pool"
           echo "RUSTUP_HOME=/usr/local/rustup"
           echo "CARGO_HOME=/usr/local/cargo"
         } >> "$GITHUB_ENV"
