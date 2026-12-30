@@ -57,7 +57,8 @@ runs:
         timed() {
           local TIMEFORMAT="$1 took %3R s"
           shift
-          time "$@"
+          # Bash 5.3 can exec a bare timed command in a background function, skipping later installs.
+          time { "$@"; }
         }
 
         # The review action installs uv itself when missing, but its installer has no download
