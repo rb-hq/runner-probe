@@ -38,9 +38,9 @@
     },
     {
       "customType": "regex",
-      "description": "Update the actions runner version downloaded by the pool workflow",
-      "managerFilePatterns": ["/^\\.github/workflows/pool\\.yml$/"],
-      "matchStrings": ["RUNNER_VERSION:\\s*['\"]?(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "description": "Update the actions runner version in the pool setup action",
+      "managerFilePatterns": ["/^\\.github/actions/setup-toolchains/action\\.yml$/"],
+      "matchStrings": ["RUNNER_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "actions/runner",
       "extractVersionTemplate": "^v(?<version>.*)$"

@@ -1,12 +1,20 @@
 name: Set up shared toolchains
-description: Preinstall uv, Bun, Deno, rustup and Cargo on all hosts, plus ffmpeg and webp on Ubuntu
+description: Prepare independent Actions runners alongside shared toolchains
+inputs:
+  slots:
+    description: Number of runner installations to prepare
+    required: true
 runs:
   using: composite
   steps:
     - name: Install toolchains
       shell: bash
+      env:
+        COUNT: ${{ inputs.slots }}
       run: |
         set -euo pipefail
+        [[ "$COUNT" =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "count must be an integer 1-20" >&2; exit 1; }
+        RUNNER_VERSION=2.339.1
         UV_VERSION=0.14.0
         BUN_VERSION=1.5.0
         DENO_VERSION=2.9.10
@@ -17,6 +25,7 @@ runs:
 
         case "$(uname -s)/$(uname -m)" in
           Linux/x86_64)
+            runner_pkg=linux-x64
             uv_triple=x86_64-unknown-linux-gnu
             bun_asset=bun-linux-x64
             deno_asset=deno-x86_64-unknown-linux-gnu
@@ -24,6 +33,7 @@ runs:
             rust_musl_target=x86_64-unknown-linux-musl
             ;;
           Linux/aarch64|Linux/arm64)
+            runner_pkg=linux-arm64
             uv_triple=aarch64-unknown-linux-gnu
             bun_asset=bun-linux-aarch64
             deno_asset=deno-aarch64-unknown-linux-gnu
@@ -31,6 +41,7 @@ runs:
             rust_musl_target=''
             ;;
           Darwin/x86_64)
+            runner_pkg=osx-x64
             uv_triple=x86_64-apple-darwin
             bun_asset=bun-darwin-x64
             deno_asset=deno-x86_64-apple-darwin
@@ -38,6 +49,7 @@ runs:
             rust_musl_target=''
             ;;
           Darwin/arm64)
+            runner_pkg=osx-arm64
             uv_triple=aarch64-apple-darwin
             bun_asset=bun-darwin-aarch64
             deno_asset=deno-aarch64-apple-darwin
@@ -125,17 +137,38 @@ runs:
           fi
         }
 
-        # Run independent downloads in parallel and keep their logs separate.
-        tools=(uv bun deno rust visual_tools)
+        install_runner() {
+          echo "downloading actions runner ${runner_pkg}"
+          curl -fsSL --connect-timeout 10 --max-time 180 -o "$tmp/runner.tar.gz" \
+            "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-${runner_pkg}-${RUNNER_VERSION}.tar.gz"
+          mkdir "$tmp/base"
+          tar xzf "$tmp/runner.tar.gz" -C "$tmp/base"
+        }
+
+        tools=(uv bun deno rust visual_tools runner)
+        slot_deps=()
         pids=()
         for tool in "${tools[@]}"; do
           timed "$tool" "install_${tool}" >"$tmp/${tool}.log" 2>&1 &
-          pids+=($!)
+          case "$tool" in
+            bun|runner) slot_deps+=($!) ;;
+            *) pids+=($!) ;;
+          esac
         done
+        # Only the runner tree and Bun are copied. Keep the other installs running during the copies.
         status=0
+        for pid in "${slot_deps[@]}"; do wait "$pid" || status=1; done
+        if [ "$status" -eq 0 ]; then
+          for ((i=1; i<=COUNT; i++)); do
+            POOL_ROOT="$tmp" timed "slot $i" bash "$GITHUB_ACTION_PATH/prepare-slot.sh" "$i" &
+            pids+=($!)
+          done
+        fi
         for pid in "${pids[@]}"; do wait "$pid" || status=1; done
         for tool in "${tools[@]}"; do cat "$tmp/${tool}.log"; done
         [ "$status" -eq 0 ]
+        # System packages install once, after the visual tools release the apt lock.
+        (cd "$tmp/base" && { [ ! -f ./bin/installdependencies.sh ] || ./bin/installdependencies.sh >/dev/null 2>&1; }) || true
 
         {
           echo "RUSTUP_HOME=/usr/local/rustup"

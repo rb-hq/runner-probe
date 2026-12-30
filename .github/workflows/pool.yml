@@ -52,12 +52,13 @@ jobs:
       IDLE_MINUTES: ${{ inputs.idle-minutes || '3' }}
       MAX_MINUTES: ${{ inputs.max-minutes || '120' }}
       ORG: promplate
-      RUNNER_VERSION: "2.339.1"
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-toolchains
+        with:
+          slots: ${{ env.COUNT }}
       - name: start the pool
         env:
           ADMIN_TOKEN: ${{ secrets.PROMPLATE_RUNNER_TOKEN }}
@@ -72,20 +73,12 @@ jobs:
             echo "$1 must be an integer $3-$4" >&2
             exit 1
           }
-          need count "$COUNT" 1 20
           need idle-minutes "$IDLE_MINUTES" 1 60
           need max-minutes "$MAX_MINUTES" 10 300
           # Jobs must not inherit these: GH_TOKEN in the environment overrides the App token the review
           # action writes into GH_CONFIG_DIR, and the runners' jobs would then fail with HTTP 403.
           admin="$ADMIN_TOKEN"
           unset ADMIN_TOKEN GH_TOKEN
-          case "$(uname -s)/$(uname -m)" in
-            Linux/x86_64) pkg=linux-x64 ;;
-            Linux/aarch64|Linux/arm64) pkg=linux-arm64 ;;
-            Darwin/x86_64) pkg=osx-x64 ;;
-            Darwin/arm64) pkg=osx-arm64 ;;
-            *) echo "unsupported platform $(uname -s)/$(uname -m)" >&2; exit 1 ;;
-          esac
           POOL_ROOT="$RUNNER_TEMP/pool"
           export POOL_ROOT
           echo "POOL_ROOT=$POOL_ROOT" >> "$GITHUB_ENV"
@@ -99,12 +92,6 @@ jobs:
           [ -n "$f" ] || exit 0
           grep -ho '"jobDisplayName": "[^"]*"' "$f" 2>/dev/null | tail -1 | cut -d'"' -f4
           JOBNAME
-          echo "downloading actions runner ${pkg}"
-          curl -fsSL --connect-timeout 10 --max-time 180 -o "$POOL_ROOT/runner.tar.gz" "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-${pkg}-${RUNNER_VERSION}.tar.gz"
-          # System packages install once; racing a copy per slot only fights over the dpkg lock.
-          mkdir -p "$POOL_ROOT/base"
-          tar xzf "$POOL_ROOT/runner.tar.gz" -C "$POOL_ROOT/base"
-          (cd "$POOL_ROOT/base" && { [ ! -f ./bin/installdependencies.sh ] || ./bin/installdependencies.sh >/dev/null 2>&1; }) || true
           cat > "$POOL_ROOT/slot.sh" <<'SLOT'
           #!/bin/bash
           set -uo pipefail
@@ -171,14 +158,6 @@ jobs:
             echo "[slot ${i}] runner exited"
           done
           SLOT
-          # Decompress once. Publish independent copies before accepting any jobs.
-          pids=()
-          for ((i=1; i<=COUNT; i++)); do
-            bash .github/actions/setup-toolchains/prepare-slot.sh "$i" &
-            pids+=($!)
-          done
-          for pid in "${pids[@]}"; do wait "$pid"; done
-          rm -rf "$POOL_ROOT/base" "$POOL_ROOT/runner.tar.gz"
           # Pass the credential once per controller without a persistent file or command argument.
           for ((i=1; i<=COUNT; i++)); do
             nohup bash "$POOL_ROOT/slot.sh" "$i" 3<<<"$admin" > "$POOL_ROOT/slot-${i}.log" 2>&1 &

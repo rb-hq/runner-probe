@@ -24,6 +24,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-toolchains
+        with:
+          slots: 2
       - name: Check the system decoders used by visual jobs
         if: runner.os == 'Linux'
         run: |
@@ -41,16 +43,14 @@ jobs:
           if [[ "$RUNNER_OS/$RUNNER_ARCH" == Linux/X64 ]]; then
             rustup target list --installed | grep -Fx x86_64-unknown-linux-musl
           fi
-          export POOL_ROOT="$RUNNER_TEMP/pool"
-          mkdir -p "$POOL_ROOT/base/bin"
-          touch "$POOL_ROOT/base/bin/runner"
           for i in 1 2; do
-            bash .github/actions/setup-toolchains/prepare-slot.sh "$i"
-            test -f "$HOME/eph-r$i/bin/runner"
+            test -x "$HOME/eph-r$i/bin/Runner.Listener"
+            test -x "$HOME/eph-r$i/config.sh"
             bun="${HOME%/*}/runner-$i/.bun/bin/bun"
             test "$("$bun" --revision)" = "$(/usr/local/bin/bun --revision)"
             [[ ! "$bun" -ef /usr/local/bin/bun ]]
           done
+          [[ ! "$HOME/eph-r1/bin/Runner.Listener" -ef "$HOME/eph-r2/bin/Runner.Listener" ]]
           version=$(deno --version | awk 'NR == 1 { print $2 }')
           arch=$(echo "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')
           dir="$RUNNER_TOOL_CACHE/deno/$version/$arch"
