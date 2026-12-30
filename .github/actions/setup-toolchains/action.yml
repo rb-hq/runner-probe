@@ -53,6 +53,13 @@ runs:
         sudo mkdir -p /usr/local/bin /usr/local/rustup /usr/local/cargo
         sudo chown "$(id -u):$(id -g)" /usr/local/rustup /usr/local/cargo
 
+        # Per-tool logs are printed after the last download, so their timestamps hide stalls.
+        timed() {
+          local TIMEFORMAT="$1 took %3R s"
+          shift
+          time "$@"
+        }
+
         # The review action installs uv itself when missing, but its installer has no download
         # timeout and has hung on this host, so install the pinned tarball before any job starts.
         install_uv() {
@@ -95,13 +102,11 @@ runs:
           curl -fsSL --connect-timeout 10 --max-time 180 -o "$tmp/rustup-init" \
             "https://static.rust-lang.org/rustup/dist/${rustup_host}/rustup-init"
           chmod +x "$tmp/rustup-init"
-          RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
-            "$tmp/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
-          RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
-            /usr/local/cargo/bin/rustup component add rustfmt clippy
+          export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+          timed rustup-init "$tmp/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
+          timed "rustup components" /usr/local/cargo/bin/rustup component add rustfmt clippy
           if [ -n "$rust_musl_target" ]; then
-            RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
-              /usr/local/cargo/bin/rustup target add "$rust_musl_target"
+            timed "rustup target" /usr/local/cargo/bin/rustup target add "$rust_musl_target"
           fi
         }
 
@@ -109,8 +114,12 @@ runs:
         install_visual_tools() {
           if [[ "$RUNNER_OS" != Linux || ( -x /usr/bin/ffmpeg && -x /usr/bin/ffprobe && -x /usr/bin/dwebp ) ]]; then return 0; fi
           echo "installing ffmpeg and webp"
-          local apt=(sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=15)
-          if ! "${apt[@]}" update -qq || ! "${apt[@]}" install -y --no-install-recommends ffmpeg webp >/dev/null; then
+          # Bound mirror waits without interrupting dpkg while it writes the system database.
+          local apt=(apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=15)
+          local packages=(install -y --no-install-recommends ffmpeg webp)
+          if ! timed "apt update" sudo -n timeout -k 5s 15s "${apt[@]}" update -qq ||
+             ! timed "apt download" sudo -n timeout -k 5s 30s "${apt[@]}" --download-only "${packages[@]}" >/dev/null ||
+             ! timed "apt install" sudo -n env DEBIAN_FRONTEND=noninteractive "${apt[@]}" --no-download "${packages[@]}" >/dev/null; then
             echo "::warning::Could not preinstall ffmpeg and webp. Visual jobs will retry."
           fi
         }
@@ -119,7 +128,7 @@ runs:
         tools=(uv bun deno rust visual_tools)
         pids=()
         for tool in "${tools[@]}"; do
-          "install_${tool}" >"$tmp/${tool}.log" 2>&1 &
+          timed "$tool" "install_${tool}" >"$tmp/${tool}.log" 2>&1 &
           pids+=($!)
         done
         status=0
@@ -140,7 +149,7 @@ runs:
         # on the host so jobs can reuse it. The package shebang is `node`, which this host lacks,
         # so the shim runs the CLI under bun the same way `bunx --bun` does.
         echo "installing skills CLI"
-        sudo env BUN_INSTALL=/usr/local /usr/local/bin/bun add -g skills@latest >/dev/null
+        timed skills sudo env BUN_INSTALL=/usr/local /usr/local/bin/bun add -g skills@latest >/dev/null
         sudo rm -f /usr/local/bin/skills
         printf '#!/bin/sh\nexec /usr/local/bin/bun /usr/local/install/global/node_modules/skills/bin/cli.mjs "$@"\n' | sudo tee /usr/local/bin/skills >/dev/null
         sudo chmod 755 /usr/local/bin/skills
