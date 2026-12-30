@@ -116,14 +116,20 @@ runs:
           fi
         }
 
-        # Install once before slots can race for the apt lock. Visual jobs can retry on a mirror failure.
+        # Visual jobs can retry on a mirror failure.
         install_visual_tools() {
           if [[ "$RUNNER_OS" != Linux || ( -x /usr/bin/ffmpeg && -x /usr/bin/ffprobe && -x /usr/bin/dwebp ) ]]; then return 0; fi
           echo "installing ffmpeg and webp"
           # Bound mirror waits without interrupting dpkg while it writes the system database.
           local apt=(apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=15)
           local packages=(install -y --no-install-recommends ffmpeg webp)
-          if ! timed "apt update" sudo -n timeout -k 5s 30s "${apt[@]}" update -qq ||
+          local update_status=0
+          timed "apt update" sudo -n timeout -k 5s 30s "${apt[@]}" update -qq || update_status=$?
+          # Only a timeout can fall back to the image's package lists. Preserve apt's own errors.
+          if ((update_status == 124)); then
+            echo "::warning::apt update timed out. Trying the existing package lists."
+          fi
+          if ((update_status != 0 && update_status != 124)) ||
              ! timed "apt download" sudo -n timeout -k 5s 30s "${apt[@]}" --download-only "${packages[@]}" >/dev/null ||
              ! timed "apt install" sudo -n env DEBIAN_FRONTEND=noninteractive "${apt[@]}" --no-download "${packages[@]}" >/dev/null; then
             echo "::warning::Could not preinstall ffmpeg and webp. Visual jobs will retry."
@@ -140,7 +146,21 @@ runs:
         }
 
         # Run independent downloads in parallel and keep their logs separate.
-        tools=(uv bun deno rust visual_tools runner)
+        tools=(uv bun deno rust runner)
+        if [[ "$RUNNER_OS" == Linux && -x /usr/bin/flock && -r /var/lib/apt ]]; then
+          mkdir -p "$pool"
+          # Take Platform's apt lock before any slot can start. Only the background installer
+          # keeps the descriptor after this block, and its log outlives the setup step.
+          {
+            if /usr/bin/flock -n 9; then
+              (trap '' HUP; timed visual_tools install_visual_tools) </dev/null >"$pool/visual-tools.log" 2>&1 &
+            else
+              echo "::warning::The apt lock is busy. Visual jobs will install ffmpeg and webp."
+            fi
+          } 9</var/lib/apt
+        else
+          tools+=(visual_tools)
+        fi
         pids=()
         for tool in "${tools[@]}"; do
           timed "$tool" "install_${tool}" >"$tmp/${tool}.log" 2>&1 &

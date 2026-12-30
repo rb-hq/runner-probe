@@ -87,8 +87,6 @@ jobs:
           [ -n "$f" ] || exit 0
           grep -ho '"jobDisplayName": "[^"]*"' "$f" 2>/dev/null | tail -1 | cut -d'"' -f4
           JOBNAME
-          # System packages install once; racing a copy per slot only fights over the dpkg lock.
-          (cd "$POOL_ROOT/base" && { [ ! -f ./bin/installdependencies.sh ] || ./bin/installdependencies.sh >/dev/null 2>&1; }) || true
           cat > "$POOL_ROOT/slot.sh" <<'SLOT'
           #!/bin/bash
           set -uo pipefail
@@ -155,7 +153,7 @@ jobs:
             echo "[slot ${i}] runner exited"
           done
           SLOT
-          # Copy after toolchain setup so the slots don't compete with apt and rustup for disk I/O.
+          # Wait for rustup before copying the runner to avoid competing for disk I/O.
           pids=()
           for ((i=1; i<=COUNT; i++)); do
             bash .github/actions/setup-toolchains/prepare-slot.sh "$i" &
@@ -419,6 +417,7 @@ jobs:
         run: |
           set -uo pipefail
           [ -n "${POOL_ROOT:-}" ] && [ -d "$POOL_ROOT" ] || exit 0
+          if [ -f "$POOL_ROOT/visual-tools.log" ]; then cat "$POOL_ROOT/visual-tools.log"; fi
           total=0
           seconds=0
           rows=""
